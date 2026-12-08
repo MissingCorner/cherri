@@ -9,6 +9,10 @@ import SwiftUI
 enum SubtitleOverlayStyle {
     static let fontSizeKey = "overlayFontSize"
     static let colorKey = "overlayTextColor"
+    /// How many earlier lines stay on screen above the latest one.
+    static let retainedLinesKey = "overlayRetainedLines"
+    static let defaultRetainedLines = 0
+    static let retainedLinesRange = 0...5
     static let defaultFontSize = 30.0
     static let fontSizeRange = 14.0...96.0
     static let fontSizeStep = 2.0
@@ -148,17 +152,21 @@ struct SubtitleOverlayView: View {
 
     @AppStorage(SubtitleOverlayStyle.fontSizeKey) private var fontSize = SubtitleOverlayStyle.defaultFontSize
     @AppStorage(SubtitleOverlayStyle.colorKey) private var colorHex = SubtitleOverlayStyle.defaultColor
+    @AppStorage(SubtitleOverlayStyle.retainedLinesKey) private var retainedLines = SubtitleOverlayStyle.defaultRetainedLines
     @State private var hovering = false
     @State private var resizing = false
 
     private var showChrome: Bool { hovering || resizing }
     private var textColor: Color { Color(nsColor: NSColor(hex: colorHex) ?? .white) }
 
-    /// Only the latest line and the one before it. Meeting mode subtitles
-    /// the other side (what you need to read); the
-    /// in-person Live mode shows both directions, as its caption feed does.
+    /// The latest line plus however many earlier ones the user keeps (none
+    /// by default). Meeting mode subtitles the other side (what you need to
+    /// read); the in-person Live mode shows both directions, as its caption
+    /// feed does.
     private var lines: [Caption] {
-        Array(store.captions.filter { state.liveMode || $0.speaker == .them }.suffix(2))
+        let range = SubtitleOverlayStyle.retainedLinesRange
+        let kept = min(max(retainedLines, range.lowerBound), range.upperBound)
+        return Array(store.captions.filter { state.liveMode || $0.speaker == .them }.suffix(1 + kept))
     }
 
     var body: some View {
@@ -188,7 +196,7 @@ struct SubtitleOverlayView: View {
         .animation(.easeOut(duration: 0.15), value: showChrome)
     }
 
-    // MARK: Subtitles — the latest line with the one before it, dimmed, above
+    // MARK: Subtitles — the latest line, with any kept earlier ones dimmed above
 
     private var subtitles: some View {
         let visible = lines

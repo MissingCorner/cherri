@@ -603,6 +603,8 @@ private struct ErrorToast: View {
 
 private struct SettingsSidebar: View {
     @EnvironmentObject var state: AppState
+    @AppStorage(SubtitleOverlayStyle.retainedLinesKey)
+    private var overlayRetainedLines = SubtitleOverlayStyle.defaultRetainedLines
 
     private var locked: Bool { state.isRunning || state.isStarting }
 
@@ -649,6 +651,10 @@ private struct SettingsSidebar: View {
                 caption("Shows translated text below the stage. Off saves cost — on Gemini, transcription is a billed extra. Takes effect on the next Start.")
                 Toggle("Screen overlay subtitles", isOn: $state.overlayEnabled)
                 caption("Floats the translation as subtitles above every window, full-screen apps included (⇧⌘O). Drag it anywhere; hover for text size, color, and the resize corner.")
+                Stepper(value: $overlayRetainedLines, in: SubtitleOverlayStyle.retainedLinesRange) {
+                    LabeledContent("Earlier lines kept", value: "\(overlayRetainedLines)")
+                }
+                caption("How many previous lines stay on the overlay above the latest one. 0 shows only the latest line.")
             }
 
             Section("Devices") {
