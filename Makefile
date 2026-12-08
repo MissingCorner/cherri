@@ -20,7 +20,18 @@ ifeq ($(SIGN_ID),)
 SIGN_ID    := -
 endif
 TARGET     := $(ARCH)-apple-macosx26.0
-SDK        := $(shell xcrun --show-sdk-path)
+# SwiftUI's @State etc. are macros in the macOS 27 SDK, and the Command Line
+# Tools don't ship the SwiftUIMacros compiler plugin. If the active developer
+# dir lacks it and Xcode is installed, build with Xcode's toolchain instead
+# (no `xcode-select -s` needed).
+SWIFTUI_PLUGIN := Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib
+XCODE_DEV      := /Applications/Xcode.app/Contents/Developer
+ifeq ($(wildcard $(shell xcode-select -p)/$(SWIFTUI_PLUGIN)),)
+ifneq ($(wildcard $(XCODE_DEV)/$(SWIFTUI_PLUGIN)),)
+export DEVELOPER_DIR := $(XCODE_DEV)
+endif
+endif
+SDK        := $(shell $(if $(DEVELOPER_DIR),DEVELOPER_DIR=$(DEVELOPER_DIR)) xcrun --show-sdk-path)
 
 DRIVER_NAME    := MIAgentAudio
 DRIVER_BUNDLE  := $(BUILD)/$(DRIVER_NAME).driver
