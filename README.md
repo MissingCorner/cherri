@@ -98,6 +98,15 @@ style are remembered. In meeting mode it shows the other side's speech; in
 Live mode, both directions. It shows only the latest line by default;
 **Earlier lines kept** in Settings (0–5) keeps previous lines above it.
 
+## Transcription only (no dubbing)
+
+Toggle **Transcription only** (⌘D, the button under the translate switches,
+Settings, or the menu bar icon) to stop dubbing and translating altogether.
+The interpreter sessions stay disconnected, so nothing is billed there; only
+speech-to-text runs, in the original language, feeding the captions, the
+subtitle overlay and Call Insight. It needs the OpenAI key and can be flipped
+mid-session — the interpreter connects the moment you turn dubbing back on.
+
 ## Call Insight
 
 The **Call Insight** tab is a silent copilot for the meeting. Turn on **Live

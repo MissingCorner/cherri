@@ -49,7 +49,9 @@ private struct StatusBarMenu: View {
 
             Divider()
 
-            Button(state.isRunning ? "Stop Interpreting" : "Start Interpreting") {
+            Button(state.isRunning
+                   ? (state.transcribeOnly ? "Stop Transcribing" : "Stop Interpreting")
+                   : (state.transcribeOnly ? "Start Transcribing" : "Start Interpreting")) {
                 state.toggle()
             }
             .disabled(state.isStarting)
@@ -62,8 +64,13 @@ private struct StatusBarMenu: View {
             Button(state.translateMeeting ? "Stop Translating Meeting" : "Translate Meeting") {
                 state.translateMeeting.toggle()
             }
+            .disabled(state.transcribeOnly)
             Button(state.translateMine ? "Stop Translating My Voice" : "Translate My Voice") {
                 state.translateMine.toggle()
+            }
+            .disabled(state.transcribeOnly)
+            Button(state.transcribeOnly ? "Turn Dubbing Back On" : "Transcription Only (No Dubbing)") {
+                state.transcribeOnly.toggle()
             }
 
             Button(state.overlayEnabled ? "Hide Subtitle Overlay" : "Show Subtitle Overlay") {
@@ -88,6 +95,9 @@ private struct StatusBarMenu: View {
         if state.isStarting { return "Starting…" }
         if state.isRunning {
             let pair = "\(AppState.languageName(for: state.meetingLanguageCode)) ↔ \(AppState.languageName(for: state.userLanguageCode))"
+            if state.transcribeOnly {
+                return state.micMuted ? "Transcribing only · mic muted" : "Transcribing only — no dubbing"
+            }
             var line = "Interpreting · \(pair)"
             if state.micMuted { line += " · mic muted" }
             if !state.translateMeeting { line += " · meeting untranslated" }

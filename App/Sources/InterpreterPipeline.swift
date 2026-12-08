@@ -86,10 +86,11 @@ final class InterpreterPipeline {
         /// Translate my voice for the meeting. Off: the meeting hears my real
         /// voice only and nothing streams outbound.
         var translateMine: Bool = true
-        /// Call Insight: keep cheap transcription sessions ready so the
-        /// transcript covers any direction that isn't being translated
-        /// (translated directions reuse the interpreter's own transcript).
-        var insightTranscription: Bool = false
+        /// Call Insight or transcription-only mode: keep cheap
+        /// transcription sessions ready so the transcript covers any
+        /// direction that isn't being translated (translated directions
+        /// reuse the interpreter's own transcript).
+        var fallbackTranscription: Bool = false
         /// OpenAI key for the transcription sessions (may differ from
         /// `apiKey` when Gemini is the translation provider).
         var openAIKey: String = ""
@@ -161,9 +162,9 @@ final class InterpreterPipeline {
         sttMic = nil
     }
 
-    /// Call Insight toggled while running: bring the fallback transcription
-    /// up or down without restarting the session.
-    func setInsightTranscription(_ enabled: Bool, openAIKey: String) {
+    /// Call Insight or transcription-only toggled while running: bring the
+    /// fallback transcription up or down without restarting the session.
+    func setFallbackTranscription(_ enabled: Bool, openAIKey: String) {
         apiSendQueue.async { [weak self] in
             guard let self, self.isRunning, let config = self.config else { return }
             if enabled {
@@ -330,6 +331,7 @@ final class InterpreterPipeline {
     /// through to the speakers at full volume.
     func setInboundPaused(_ paused: Bool) {
         inboundPaused = paused
+        connectTranslationSessions()
         onStatus?(paused ? "Meeting translation off — original audio passes through" : "Meeting translation on")
     }
 
@@ -339,7 +341,29 @@ final class InterpreterPipeline {
 
     func setOutboundEnabled(_ enabled: Bool) {
         outboundEnabled = enabled
+        connectTranslationSessions()
         onStatus?(enabled ? "My-voice translation on" : "My-voice translation off — real voice only")
+    }
+
+    // An interpreter session costs nothing until it is connected, so each
+    // one connects the first time its direction is switched on — at Start,
+    // or later from the UI. With everything off (transcription only) no
+    // interpreter session is ever opened.
+    private var inboundConnected = false
+    private var outboundConnected = false
+
+    private func connectTranslationSessions() {
+        guard isRunning, let config else { return }
+        // Live mode: one mic feeds both directions, mastered by outbound.
+        let needInbound = config.liveMode ? (outboundEnabled && !inboundPaused) : !inboundPaused
+        if needInbound, !inboundConnected {
+            inboundConnected = true
+            sessionInbound?.connect()
+        }
+        if outboundEnabled, !outboundConnected {
+            outboundConnected = true
+            sessionOutbound?.connect()
+        }
     }
 
     // MARK: Lifecycle
@@ -478,12 +502,13 @@ final class InterpreterPipeline {
             self?.onCaption?(delta, isFinal, .you)
         }
 
-        inbound.connect()
-        outbound.connect()
+        // The interpreter sessions connect lazily — only once their
+        // direction is actually translating (see connectTranslationSessions).
+        // Transcription-only never opens them.
 
         // --- Fallback transcription for untranslated directions ----------------
         translationTranscripts = config.provider == .openAI || config.captionsEnabled
-        if config.insightTranscription {
+        if config.fallbackTranscription {
             openInsightTranscription(openAIKey: config.openAIKey, liveMode: config.liveMode)
         }
 
@@ -650,6 +675,7 @@ final class InterpreterPipeline {
         inboundPaused = !config.translateMeeting
         outboundEnabled = config.translateMine
         isRunning = true
+        connectTranslationSessions()
         onStatus?("Pipeline running")
     }
 
@@ -667,6 +693,8 @@ final class InterpreterPipeline {
         sessionOutbound?.close()
         sessionInbound = nil
         sessionOutbound = nil
+        inboundConnected = false
+        outboundConnected = false
         closeInsightTranscription()
         sttMeetingTo24k = nil
         sttMicTo24k = nil

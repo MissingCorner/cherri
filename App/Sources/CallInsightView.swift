@@ -21,7 +21,8 @@ struct CallInsightView: View {
             HStack(alignment: .top, spacing: 14) {
                 InsightTranscriptPanel(
                     store: transcript,
-                    listening: state.isRunning && (state.insightEnabled || state.captionsEnabled))
+                    listening: state.isRunning
+                        && (state.insightEnabled || state.captionsEnabled || state.transcribeOnly))
                     .frame(width: 250)
                 Divider()
                 insightFeed

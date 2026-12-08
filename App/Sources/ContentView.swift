@@ -35,7 +35,7 @@ struct ContentView: View {
                     Spacer(minLength: 0)
                     centerSection
                     Spacer(minLength: 0)
-                    if state.captionsEnabled {
+                    if state.captionsEnabled || state.transcribeOnly {
                         CaptionsStrip(store: state.captionStore)
                             .frame(height: 235)
                     }
@@ -122,7 +122,7 @@ struct ContentView: View {
                     isRunning: state.isRunning,
                     isStarting: state.isStarting,
                     micMuted: state.micMuted,
-                    inboundPaused: !state.translateMeeting
+                    inboundPaused: !state.dubsMeeting
                 ) {
                     state.toggle()
                 }
@@ -146,10 +146,11 @@ struct ContentView: View {
                     state.translateMeeting.toggle()
                 } label: {
                     Label("\(state.liveMode ? "Them" : "Meeting") → \(AppState.languageName(for: state.userLanguageCode))",
-                          systemImage: state.translateMeeting ? "checkmark.circle.fill" : "circle")
+                          systemImage: state.dubsMeeting ? "checkmark.circle.fill" : "circle")
                 }
                 .buttonStyle(.glass)
-                .tint(state.translateMeeting ? .blue : nil)
+                .tint(state.dubsMeeting ? .blue : nil)
+                .disabled(state.transcribeOnly)
                 .keyboardShortcut("p", modifiers: [.command])
                 .help("Translate the \(state.liveMode ? "other side" : "meeting") for you (⌘P). Off: you hear the original only, nothing streams inbound.")
 
@@ -157,10 +158,11 @@ struct ContentView: View {
                     state.translateMine.toggle()
                 } label: {
                     Label("Me → \(AppState.languageName(for: state.meetingLanguageCode))",
-                          systemImage: state.translateMine ? "checkmark.circle.fill" : "circle")
+                          systemImage: state.dubsMine ? "checkmark.circle.fill" : "circle")
                 }
                 .buttonStyle(.glass)
-                .tint(state.translateMine ? .green : nil)
+                .tint(state.dubsMine ? .green : nil)
+                .disabled(state.transcribeOnly)
                 .keyboardShortcut("t", modifiers: [.command])
                 .help(state.liveMode
                       ? "Master translation switch in Live mode (⌘T). Off: nothing is translated — the shared mic can't tell speakers apart."
@@ -179,6 +181,17 @@ struct ContentView: View {
                     .help("Mute your mic entirely (⌘M)")
                 }
             }
+
+            Button {
+                state.transcribeOnly.toggle()
+            } label: {
+                Label("Transcription only — no dubbing",
+                      systemImage: state.transcribeOnly ? "checkmark.circle.fill" : "circle")
+            }
+            .buttonStyle(.glass)
+            .tint(state.transcribeOnly ? .orange : nil)
+            .keyboardShortcut("d", modifiers: [.command])
+            .help("Turn off dubbing and translation (⌘D): only speech-to-text runs, in the original language, for captions, the overlay and Call Insight. Far cheaper than interpreting.")
 
             if !state.isRunning && !state.driverInstalled && !state.liveMode {
                 Label("Audio driver not installed — run `make install-driver`", systemImage: "exclamationmark.triangle.fill")
@@ -240,11 +253,14 @@ struct ContentView: View {
 
     private var statusTitle: String {
         if state.isStarting { return "Starting…" }
-        if state.isRunning { return "Interpreting" }
+        if state.isRunning { return state.transcribeOnly ? "Transcribing" : "Interpreting" }
         return "Ready"
     }
 
     private var statusSubtitle: String {
+        if state.transcribeOnly {
+            return "Transcription only — no dubbing, no translation"
+        }
         let engine = state.provider == "gemini" ? "Gemini Live Translate" : state.effectiveModel
         if state.isRunning || state.isStarting {
             return state.liveMode ? "\(engine) · live conversation" : engine
@@ -433,18 +449,25 @@ private struct CaptionsStrip: View {
                 LiveCaptionFeed(
                     myLanguage: AppState.languageName(for: state.userLanguageCode),
                     theirLanguage: AppState.languageName(for: state.meetingLanguageCode),
-                    captions: store.captions.filter(\.isTranslation))
+                    captions: store.captions)
             } else {
                 HStack(spacing: 0) {
+                    // A translated direction shows the interpreter's text;
+                    // an untranslated one shows the original speech (when
+                    // transcription-only or Call Insight transcribes it).
                     CaptionFeed(
-                        title: "Them → \(AppState.languageName(for: state.userLanguageCode))",
+                        title: state.dubsMeeting
+                            ? "Them → \(AppState.languageName(for: state.userLanguageCode))"
+                            : "Them · original",
                         accent: .blue,
-                        captions: store.captions.filter { $0.speaker == .them && $0.isTranslation })
+                        captions: store.captions.filter { $0.speaker == .them })
                     Divider()
                     CaptionFeed(
-                        title: "You → \(AppState.languageName(for: state.meetingLanguageCode))",
+                        title: state.dubsMine
+                            ? "You → \(AppState.languageName(for: state.meetingLanguageCode))"
+                            : "You · original",
                         accent: .green,
-                        captions: store.captions.filter { $0.speaker == .you && $0.isTranslation })
+                        captions: store.captions.filter { $0.speaker == .you })
                 }
             }
         }
@@ -647,6 +670,8 @@ private struct SettingsSidebar: View {
                     ForEach(AppState.languages) { Text($0.name).tag($0.code) }
                 }
                 caption("Your language — the meeting is translated into this for you. Spoken input is always auto-detected; these set what each side hears.")
+                Toggle("Transcription only", isOn: $state.transcribeOnly)
+                caption("No dubbing and no translation (⌘D): the interpreter stays disconnected and only speech-to-text runs, in the original language — for captions, the overlay and Call Insight at a fraction of the cost. Uses the OpenAI key. Switchable mid-session.")
                 Toggle("Live captions", isOn: $state.captionsEnabled)
                 caption("Shows translated text below the stage. Off saves cost — on Gemini, transcription is a billed extra. Takes effect on the next Start.")
                 Toggle("Screen overlay subtitles", isOn: $state.overlayEnabled)

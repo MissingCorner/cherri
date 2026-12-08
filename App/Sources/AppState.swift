@@ -57,7 +57,37 @@ final class AppState: ObservableObject {
     }
     private let subtitleOverlay = SubtitleOverlayController()
     /// Anything on screen (or the insight engine) that reads the transcript.
-    private var wantsTranscript: Bool { captionsEnabled || insightEnabled || overlayEnabled }
+    private var wantsTranscript: Bool {
+        captionsEnabled || insightEnabled || overlayEnabled || transcribeOnly
+    }
+
+    /// Transcription only: no dubbing and no translation at all. The
+    /// interpreter sessions stay closed (nothing billed there); cheap
+    /// speech-to-text alone feeds captions, the overlay and Call Insight in
+    /// the original language. The two translate switches keep their values
+    /// for when this is turned back off.
+    @Published var transcribeOnly: Bool {
+        didSet {
+            UserDefaults.standard.set(transcribeOnly, forKey: "transcribeOnly")
+            pipeline.setInboundPaused(!dubsMeeting)
+            pipeline.setOutboundEnabled(dubsMine)
+            syncFallbackTranscription()
+        }
+    }
+    /// Whether each direction is actually being translated and dubbed.
+    var dubsMeeting: Bool { translateMeeting && !transcribeOnly }
+    var dubsMine: Bool { translateMine && !transcribeOnly }
+
+    /// The speech-to-text fallback runs for the explicit opt-ins only —
+    /// Call Insight and transcription-only — never just because captions
+    /// are on, so an untranslated direction isn't billed by surprise.
+    private var wantsFallbackTranscription: Bool { insightEnabled || transcribeOnly }
+
+    private func syncFallbackTranscription() {
+        pipeline.setFallbackTranscription(
+            wantsFallbackTranscription,
+            openAIKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
     @Published var voiceGateEnabled: Bool {
         didSet { UserDefaults.standard.set(voiceGateEnabled, forKey: "voiceGateEnabled") }
     }
@@ -100,9 +130,7 @@ final class AppState: ObservableObject {
             else if isRunning { startInsightEngine() }
             // Bring the fallback transcription up/down mid-session too, so
             // the transcript covers untranslated directions right away.
-            pipeline.setInsightTranscription(
-                insightEnabled,
-                openAIKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+            syncFallbackTranscription()
         }
     }
     @Published var insightContext = "" {
@@ -256,13 +284,13 @@ final class AppState: ObservableObject {
     @Published var translateMeeting: Bool {
         didSet {
             UserDefaults.standard.set(translateMeeting, forKey: "translateMeeting")
-            pipeline.setInboundPaused(!translateMeeting)
+            pipeline.setInboundPaused(!dubsMeeting)
         }
     }
     @Published var translateMine: Bool {
         didSet {
             UserDefaults.standard.set(translateMine, forKey: "translateMine")
-            pipeline.setOutboundEnabled(translateMine)
+            pipeline.setOutboundEnabled(dubsMine)
         }
     }
     @Published var statusLines: [String] = []
@@ -336,6 +364,7 @@ final class AppState: ObservableObject {
         translateMeeting = defaults.object(forKey: "translateMeeting") == nil
             ? true : defaults.bool(forKey: "translateMeeting")
         translateMine = defaults.bool(forKey: "translateMine")
+        transcribeOnly = defaults.bool(forKey: "transcribeOnly")
         insightEnabled = defaults.bool(forKey: "insightEnabled")
         insightContext = defaults.string(forKey: "insightContext") ?? ""
         meetingOriginalMix = defaults.object(forKey: "meetingOriginalMix") == nil
@@ -489,11 +518,19 @@ final class AppState: ObservableObject {
         }
         let key = (activeProvider == .gemini ? geminiApiKey : apiKey)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
-            lastError = activeProvider == .gemini
-                ? "Enter your Gemini API key first."
-                : "Enter your OpenAI API key first."
-            return
+        if transcribeOnly {
+            // No interpreter runs; transcription always uses OpenAI.
+            guard !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                lastError = "Transcription only needs your OpenAI API key."
+                return
+            }
+        } else {
+            guard !key.isEmpty else {
+                lastError = activeProvider == .gemini
+                    ? "Enter your Gemini API key first."
+                    : "Enter your OpenAI API key first."
+                return
+            }
         }
         guard let mic = devices.first(where: { $0.uid == selectedMicUID }),
               let output = devices.first(where: { $0.uid == selectedOutputUID }) else {
@@ -530,9 +567,9 @@ final class AppState: ObservableObject {
             meetingOriginalGain: Float(meetingOriginalMix),
             myVoiceOriginalGain: Float(myVoiceMix),
             liveMode: liveMode,
-            translateMeeting: translateMeeting,
-            translateMine: translateMine,
-            insightTranscription: insightEnabled,
+            translateMeeting: dubsMeeting,
+            translateMine: dubsMine,
+            fallbackTranscription: wantsFallbackTranscription,
             openAIKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
 
         // Pipeline startup does audio-unit setup and (optionally) waits for
@@ -642,7 +679,7 @@ final class AppState: ObservableObject {
             if noMeetingAudio { noMeetingAudio = false }
             return
         }
-        guard !meetingAudioSeen, translateMeeting, !liveMode,
+        guard !meetingAudioSeen, translateMeeting || transcribeOnly, !liveMode,
               let since = runningSince,
               Date().timeIntervalSince(since) > 8 else { return }
         if !noMeetingAudio { noMeetingAudio = true }
@@ -705,7 +742,7 @@ final class AppState: ObservableObject {
     /// A finished original-language utterance from the fallback
     /// transcription — a direction the interpreter isn't translating.
     private func appendTranscribedLine(_ text: String, speaker: Caption.Speaker) {
-        guard insightEnabled else { return }
+        guard wantsFallbackTranscription else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         captionStore.captions.append(
