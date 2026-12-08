@@ -13,6 +13,20 @@ struct CherriApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandMenu("Subtitles") {
+                Toggle("Screen Overlay", isOn: $state.overlayEnabled)
+                Divider()
+                Button("Larger Text") {
+                    SubtitleOverlayStyle.adjustFontSize(by: SubtitleOverlayStyle.fontSizeStep)
+                }
+                .keyboardShortcut("+", modifiers: [.command])
+                Button("Smaller Text") {
+                    SubtitleOverlayStyle.adjustFontSize(by: -SubtitleOverlayStyle.fontSizeStep)
+                }
+                .keyboardShortcut("-", modifiers: [.command])
+            }
+        }
 
         // Menu bar presence: filled icon while interpreting, outline when idle.
         MenuBarExtra {
@@ -50,6 +64,10 @@ private struct StatusBarMenu: View {
             }
             Button(state.translateMine ? "Stop Translating My Voice" : "Translate My Voice") {
                 state.translateMine.toggle()
+            }
+
+            Button(state.overlayEnabled ? "Hide Subtitle Overlay" : "Show Subtitle Overlay") {
+                state.overlayEnabled.toggle()
             }
 
             Divider()

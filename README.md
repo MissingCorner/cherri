@@ -88,6 +88,15 @@ make run
 Keep your Mac's *system* default output on your real speakers — only the
 meeting app should point at the virtual devices.
 
+## Screen overlay subtitles
+
+Click the captions-bubble button in the top bar (⇧⌘O), or use the menu bar
+icon, to float the translation as subtitles above every window — full-screen
+meeting apps included. Drag the box anywhere; hover it for − / + text size,
+text color, the resize corner (bottom right), and close. Position, size, and
+style are remembered. In meeting mode it shows the other side's speech; in
+Live mode, both directions.
+
 ## Translation providers & engines
 
 Two providers, selectable in **Translation service** (each with its own API

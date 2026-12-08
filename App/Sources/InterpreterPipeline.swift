@@ -1,12 +1,17 @@
 import CoreAudio
 import Foundation
 
+/// One line of the shared live transcript (Live captions + Call Insight).
 struct Caption: Identifiable, Equatable {
     enum Speaker { case them, you }
     let id = UUID()
     let speaker: Speaker
     var text: String
     var isFinal: Bool
+    /// True for the interpreter's translated output; false for an
+    /// original-language line from the fallback transcription (a direction
+    /// that isn't being translated).
+    var isTranslation = true
 }
 
 /// Wires the whole audio graph together:
@@ -58,7 +63,8 @@ final class InterpreterPipeline {
         /// dimmed to `duckGain` while the translated dub speaks over it.
         /// When false, the meeting hears only the dub.
         var voicePassthrough: Bool = true
-        /// Show live captions (on Gemini this also requests the billed
+        /// The app wants the translation transcript — for Live captions or
+        /// Call Insight (on Gemini this also requests the billed
         /// output-transcription feature; off saves money).
         var captionsEnabled: Bool = false
         /// Voice-activated streaming: only send audio to the (billed) API
@@ -80,8 +86,9 @@ final class InterpreterPipeline {
         /// Translate my voice for the meeting. Off: the meeting hears my real
         /// voice only and nothing streams outbound.
         var translateMine: Bool = true
-        /// Call Insight: run dedicated cheap transcription sessions so
-        /// insights work even with no direction translating.
+        /// Call Insight: keep cheap transcription sessions ready so the
+        /// transcript covers any direction that isn't being translated
+        /// (translated directions reuse the interpreter's own transcript).
         var insightTranscription: Bool = false
         /// OpenAI key for the transcription sessions (may differ from
         /// `apiKey` when Gemini is the translation provider).
@@ -112,13 +119,60 @@ final class InterpreterPipeline {
     private var config: Config?
     private var sessionInbound: TranslationSession?
     private var sessionOutbound: TranslationSession?
-    // Insight transcription (original language, independent of translation).
+    // Fallback transcription (original language) for Call Insight. Only fed
+    // while a direction has no translation transcript — otherwise the
+    // interpreter's own transcript is the single source for both tabs.
     private var sttMeeting: TranscriptionSession?
     private var sttMic: TranscriptionSession?
     private var sttMeetingTo24k: StreamResampler?
     private var sttMicTo24k: StreamResampler?
-    /// Finished original-language utterances from the insight transcription.
+    /// Finished original-language utterances from the fallback transcription.
     var onSTTTranscript: ((String, Caption.Speaker) -> Void)?
+    /// Whether the translation sessions deliver a transcript of what they
+    /// say. OpenAI bundles it; Gemini only when requested at connect time.
+    private var translationTranscripts = true
+
+    /// Opens the fallback transcription sessions. Called from `start` and,
+    /// on the send queue, when Call Insight is switched on mid-session.
+    private func openInsightTranscription(openAIKey: String, liveMode: Bool) {
+        guard sttMic == nil, sttMeeting == nil else { return }
+        guard !openAIKey.isEmpty else {
+            onStatus?("Insight transcription needs the OpenAI API key")
+            return
+        }
+        if !liveMode {
+            let stt = TranscriptionSession(apiKey: openAIKey, label: "stt-meeting")
+            stt.onUtterance = { [weak self] text in self?.onSTTTranscript?(text, .them) }
+            stt.onStatus = { [weak self] in self?.onStatus?($0) }
+            sttMeeting = stt
+            stt.connect()
+        }
+        let sttM = TranscriptionSession(apiKey: openAIKey, label: "stt-mic")
+        sttM.onUtterance = { [weak self] text in self?.onSTTTranscript?(text, .you) }
+        sttM.onStatus = { [weak self] in self?.onStatus?($0) }
+        sttMic = sttM
+        sttM.connect()
+    }
+
+    private func closeInsightTranscription() {
+        sttMeeting?.close()
+        sttMic?.close()
+        sttMeeting = nil
+        sttMic = nil
+    }
+
+    /// Call Insight toggled while running: bring the fallback transcription
+    /// up or down without restarting the session.
+    func setInsightTranscription(_ enabled: Bool, openAIKey: String) {
+        apiSendQueue.async { [weak self] in
+            guard let self, self.isRunning, let config = self.config else { return }
+            if enabled {
+                self.openInsightTranscription(openAIKey: openAIKey, liveMode: config.liveMode)
+            } else {
+                self.closeInsightTranscription()
+            }
+        }
+    }
 
     private var meetingCapture: CaptureUnit?   // from virtual Line Out
     private var micCapture: AudioCapturing?    // from real mic (AEC when possible)
@@ -411,8 +465,7 @@ final class InterpreterPipeline {
             self.translatedRing.write(atSpeakerRate)
         }
         inbound.onTranscript = { [weak self] delta, isFinal in
-            guard let self, self.config?.captionsEnabled == true else { return }
-            self.onCaption?(delta, isFinal, .them)
+            self?.onCaption?(delta, isFinal, .them)
         }
 
         outbound.onAudio = { [weak self] pcm16 in
@@ -422,31 +475,16 @@ final class InterpreterPipeline {
             self.outboundRing.write(atMicRate)
         }
         outbound.onTranscript = { [weak self] delta, isFinal in
-            guard let self, self.config?.captionsEnabled == true else { return }
-            self.onCaption?(delta, isFinal, .you)
+            self?.onCaption?(delta, isFinal, .you)
         }
 
         inbound.connect()
         outbound.connect()
 
-        // --- Insight transcription (independent of the translate toggles) ------
+        // --- Fallback transcription for untranslated directions ----------------
+        translationTranscripts = config.provider == .openAI || config.captionsEnabled
         if config.insightTranscription {
-            if config.openAIKey.isEmpty {
-                onStatus?("Insight transcription needs the OpenAI API key")
-            } else {
-                if !config.liveMode {
-                    let stt = TranscriptionSession(apiKey: config.openAIKey, label: "stt-meeting")
-                    stt.onUtterance = { [weak self] text in self?.onSTTTranscript?(text, .them) }
-                    stt.onStatus = { [weak self] in self?.onStatus?($0) }
-                    sttMeeting = stt
-                    stt.connect()
-                }
-                let sttM = TranscriptionSession(apiKey: config.openAIKey, label: "stt-mic")
-                sttM.onUtterance = { [weak self] text in self?.onSTTTranscript?(text, .you) }
-                sttM.onStatus = { [weak self] in self?.onStatus?($0) }
-                sttMic = sttM
-                sttM.connect()
-            }
+            openInsightTranscription(openAIKey: config.openAIKey, liveMode: config.liveMode)
         }
 
         if config.liveMode {
@@ -495,12 +533,14 @@ final class InterpreterPipeline {
                     // one shared mic can't attribute speakers, so with it off
                     // nothing is translated (otherwise the inbound direction
                     // would translate the user's own speech back at them).
-                    // Insight transcription continues regardless.
+                    // The fallback transcription takes over whenever the
+                    // interpreter isn't producing a transcript.
                     if self.outboundEnabled {
                         if !self.inboundPaused { self.sessionInbound?.sendAudio(pcm) }
                         self.sessionOutbound?.sendAudio(pcm)
                     }
-                    if let stt = self.sttMic, let to24k = self.sttMicTo24k {
+                    if !self.outboundEnabled || !self.translationTranscripts,
+                       let stt = self.sttMic, let to24k = self.sttMicTo24k {
                         stt.sendAudio(PCM.floatToPCM16(to24k.process(chunk)))
                     }
                 }
@@ -560,7 +600,8 @@ final class InterpreterPipeline {
                 if !self.inboundPaused, let toAPI = self.meetingToAPI {
                     self.sessionInbound?.sendAudio(PCM.floatToPCM16(toAPI.process(chunk)))
                 }
-                if let stt = self.sttMeeting, let to24k = self.sttMeetingTo24k {
+                if self.inboundPaused || !self.translationTranscripts,
+                   let stt = self.sttMeeting, let to24k = self.sttMeetingTo24k {
                     stt.sendAudio(PCM.floatToPCM16(to24k.process(chunk)))
                 }
             }
@@ -590,9 +631,16 @@ final class InterpreterPipeline {
             self.emitLevels()
             guard let chunk = gated else { return }
             self.apiSendQueue.async { [weak self] in
-                guard let self, !self.micMuted, let to24k = self.micToAPI else { return }
-                let at24k = to24k.process(chunk)
-                self.sessionOutbound?.sendAudio(PCM.floatToPCM16(at24k))
+                guard let self, !self.micMuted else { return }
+                // Outbound translation off: nothing streams to the
+                // interpreter (the meeting hears the real voice only).
+                if self.outboundEnabled, let toAPI = self.micToAPI {
+                    self.sessionOutbound?.sendAudio(PCM.floatToPCM16(toAPI.process(chunk)))
+                }
+                if !self.outboundEnabled || !self.translationTranscripts,
+                   let stt = self.sttMic, let to24k = self.sttMicTo24k {
+                    stt.sendAudio(PCM.floatToPCM16(to24k.process(chunk)))
+                }
             }
         }
 
@@ -619,10 +667,7 @@ final class InterpreterPipeline {
         sessionOutbound?.close()
         sessionInbound = nil
         sessionOutbound = nil
-        sttMeeting?.close()
-        sttMic?.close()
-        sttMeeting = nil
-        sttMic = nil
+        closeInsightTranscription()
         sttMeetingTo24k = nil
         sttMicTo24k = nil
 

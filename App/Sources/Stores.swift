@@ -14,6 +14,9 @@ final class LevelStore: ObservableObject {
     @Published var meetingStreaming = false
 }
 
+/// The live transcript — one model for both tabs. The Live captions strip
+/// shows its translated lines; the Call Insight panel shows all of it, and
+/// every finished line is what the insight engine reads.
 @MainActor
 final class CaptionStore: ObservableObject {
     @Published var captions: [Caption] = []

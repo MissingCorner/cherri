@@ -48,6 +48,16 @@ final class AppState: ObservableObject {
     @Published var captionsEnabled: Bool {
         didSet { UserDefaults.standard.set(captionsEnabled, forKey: "captionsEnabled") }
     }
+    /// Screen overlay mode: subtitles in a floating panel above every window.
+    @Published var overlayEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(overlayEnabled, forKey: "overlayEnabled")
+            subtitleOverlay.setVisible(overlayEnabled, state: self)
+        }
+    }
+    private let subtitleOverlay = SubtitleOverlayController()
+    /// Anything on screen (or the insight engine) that reads the transcript.
+    private var wantsTranscript: Bool { captionsEnabled || insightEnabled || overlayEnabled }
     @Published var voiceGateEnabled: Bool {
         didSet { UserDefaults.standard.set(voiceGateEnabled, forKey: "voiceGateEnabled") }
     }
@@ -88,6 +98,11 @@ final class AppState: ObservableObject {
             UserDefaults.standard.set(insightEnabled, forKey: "insightEnabled")
             if !insightEnabled { insightEngine.stop() }
             else if isRunning { startInsightEngine() }
+            // Bring the fallback transcription up/down mid-session too, so
+            // the transcript covers untranslated directions right away.
+            pipeline.setInsightTranscription(
+                insightEnabled,
+                openAIKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
         }
     }
     @Published var insightContext = "" {
@@ -295,6 +310,7 @@ final class AppState: ObservableObject {
         spokenHandshake = defaults.object(forKey: "spokenHandshake") == nil
             ? true : defaults.bool(forKey: "spokenHandshake")
         captionsEnabled = defaults.bool(forKey: "captionsEnabled")
+        overlayEnabled = defaults.bool(forKey: "overlayEnabled")
         // Defaults to true on first launch.
         voiceGateEnabled = defaults.object(forKey: "voiceGateEnabled") == nil
             ? true : defaults.bool(forKey: "voiceGateEnabled")
@@ -337,14 +353,7 @@ final class AppState: ObservableObject {
             Task { @MainActor in self?.lastError = message }
         }
         pipeline.onSTTTranscript = { [weak self] text, speaker in
-            Task { @MainActor in
-                guard let self else { return }
-                self.insightStore.transcript.append(.init(date: Date(), speaker: speaker, text: text))
-                if self.insightStore.transcript.count > 80 {
-                    self.insightStore.transcript.removeFirst(self.insightStore.transcript.count - 80)
-                }
-                self.feedInsight(speaker: speaker, text: text)
-            }
+            Task { @MainActor in self?.appendTranscribedLine(text, speaker: speaker) }
         }
         pipeline.onNotice = { [weak self] message in
             Task { @MainActor in
@@ -375,6 +384,14 @@ final class AppState: ObservableObject {
         }
 
         refreshDevices()
+
+        if overlayEnabled {
+            // After launch finishes, so the panel has a screen to land on.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.overlayEnabled else { return }
+                self.subtitleOverlay.setVisible(true, state: self)
+            }
+        }
     }
 
     // MARK: Devices
@@ -468,7 +485,6 @@ final class AppState: ObservableObject {
         saveAPIKey()
         micMuted = false
         captionStore.captions.removeAll()
-        insightStore.transcript.removeAll()
         insightStore.summary = ""
         liveCaptionIndex.removeAll()
 
@@ -488,7 +504,9 @@ final class AppState: ObservableObject {
             micDeviceID: mic.id,
             outputDeviceID: output.id,
             voicePassthrough: voicePassthrough,
-            captionsEnabled: captionsEnabled,
+            // Live captions, the subtitle overlay and Call Insight all read
+            // the same transcript.
+            captionsEnabled: wantsTranscript,
             voiceGateEnabled: voiceGateEnabled,
             meetingOriginalGain: Float(meetingOriginalMix),
             myVoiceOriginalGain: Float(myVoiceMix),
@@ -630,10 +648,15 @@ final class AppState: ObservableObject {
         return ".!?…。！？".contains(last)
     }
 
+    /// The transcript is one model shared by the Live captions strip, the
+    /// Call Insight transcript panel, and the insight engine: translated
+    /// directions contribute the interpreter's output transcript (streamed
+    /// here), untranslated ones the fallback transcription (below).
     private func appendCaption(delta: String, isFinal: Bool, speaker: Caption.Speaker) {
+        guard wantsTranscript else { return }
         if isFinal {
-            if let index = liveCaptionIndex[speaker], captionStore.captions.indices.contains(index) {
-                captionStore.captions[index].isFinal = true
+            if let index = liveCaptionIndex[speaker] {
+                finalizeCaption(at: index)
             }
             liveCaptionIndex[speaker] = nil
             return
@@ -644,23 +667,52 @@ final class AppState: ObservableObject {
             // One sentence per line: close the row at sentence boundaries so
             // the next delta starts fresh.
             if Self.endsSentence(captionStore.captions[index].text) {
-                captionStore.captions[index].isFinal = true
-                liveCaptionIndex[speaker] = nil
+                finalizeCaption(at: index)
             }
         } else {
             let trimmed = delta.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { return }
             captionStore.captions.append(Caption(speaker: speaker, text: trimmed, isFinal: false))
+            let index = captionStore.captions.count - 1
+            liveCaptionIndex[speaker] = index
             if Self.endsSentence(trimmed) {
-                captionStore.captions[captionStore.captions.count - 1].isFinal = true
-            } else {
-                liveCaptionIndex[speaker] = captionStore.captions.count - 1
+                finalizeCaption(at: index)
             }
         }
-        if captionStore.captions.count > 100 {
-            let removeCount = captionStore.captions.count - 100
-            captionStore.captions.removeFirst(removeCount)
-            liveCaptionIndex = liveCaptionIndex.mapValues { $0 - removeCount }
+        trimCaptions()
+    }
+
+    /// A finished original-language utterance from the fallback
+    /// transcription — a direction the interpreter isn't translating.
+    private func appendTranscribedLine(_ text: String, speaker: Caption.Speaker) {
+        guard insightEnabled else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        captionStore.captions.append(
+            Caption(speaker: speaker, text: trimmed, isFinal: true, isTranslation: false))
+        feedInsight(speaker: speaker, text: trimmed)
+        trimCaptions()
+    }
+
+    /// Closes a transcript line and hands it to the insight engine — every
+    /// line the user can read is a line the engine has seen.
+    private func finalizeCaption(at index: Int) {
+        guard captionStore.captions.indices.contains(index) else { return }
+        let caption = captionStore.captions[index]
+        if liveCaptionIndex[caption.speaker] == index {
+            liveCaptionIndex[caption.speaker] = nil
         }
+        guard !caption.isFinal else { return }
+        captionStore.captions[index].isFinal = true
+        feedInsight(speaker: caption.speaker, text: caption.text)
+    }
+
+    private func trimCaptions() {
+        let removeCount = captionStore.captions.count - 100
+        guard removeCount > 0 else { return }
+        captionStore.captions.removeFirst(removeCount)
+        liveCaptionIndex = liveCaptionIndex
+            .mapValues { $0 - removeCount }
+            .filter { $0.value >= 0 }
     }
 }

@@ -30,7 +30,7 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 topBar
                 if selectedTab == "insight" {
-                    CallInsightView(store: state.insightStore)
+                    CallInsightView(store: state.insightStore, transcript: state.captionStore)
                 } else {
                     Spacer(minLength: 0)
                     centerSection
@@ -73,6 +73,17 @@ struct ContentView: View {
             .labelsHidden()
             .frame(width: 220)
             Spacer()
+            Button {
+                state.overlayEnabled.toggle()
+            } label: {
+                Image(systemName: state.overlayEnabled ? "captions.bubble.fill" : "captions.bubble")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.glass)
+            .tint(state.overlayEnabled ? .blue : nil)
+            .keyboardShortcut("o", modifiers: [.command, .shift])
+            .help("Subtitle overlay on top of everything (⇧⌘O)")
             Button {
                 showSetupGuide = true
             } label: {
@@ -422,18 +433,18 @@ private struct CaptionsStrip: View {
                 LiveCaptionFeed(
                     myLanguage: AppState.languageName(for: state.userLanguageCode),
                     theirLanguage: AppState.languageName(for: state.meetingLanguageCode),
-                    captions: store.captions)
+                    captions: store.captions.filter(\.isTranslation))
             } else {
                 HStack(spacing: 0) {
                     CaptionFeed(
                         title: "Them → \(AppState.languageName(for: state.userLanguageCode))",
                         accent: .blue,
-                        captions: store.captions.filter { $0.speaker == .them })
+                        captions: store.captions.filter { $0.speaker == .them && $0.isTranslation })
                     Divider()
                     CaptionFeed(
                         title: "You → \(AppState.languageName(for: state.meetingLanguageCode))",
                         accent: .green,
-                        captions: store.captions.filter { $0.speaker == .you })
+                        captions: store.captions.filter { $0.speaker == .you && $0.isTranslation })
                 }
             }
         }
@@ -636,6 +647,8 @@ private struct SettingsSidebar: View {
                 caption("Your language — the meeting is translated into this for you. Spoken input is always auto-detected; these set what each side hears.")
                 Toggle("Live captions", isOn: $state.captionsEnabled)
                 caption("Shows translated text below the stage. Off saves cost — on Gemini, transcription is a billed extra. Takes effect on the next Start.")
+                Toggle("Screen overlay subtitles", isOn: $state.overlayEnabled)
+                caption("Floats the translation as subtitles above every window, full-screen apps included (⇧⌘O). Drag it anywhere; hover for text size, color, and the resize corner.")
             }
 
             Section("Devices") {

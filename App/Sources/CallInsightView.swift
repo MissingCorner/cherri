@@ -6,6 +6,9 @@ import UniformTypeIdentifiers
 struct CallInsightView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var store: InsightStore
+    /// The same transcript the Live tab captions draw from. Held, not
+    /// observed, so streaming tokens only re-render the transcript panel.
+    let transcript: CaptionStore
     @State private var showImporter = false
 
     var body: some View {
@@ -14,7 +17,9 @@ struct CallInsightView: View {
             preparation
             Divider()
             HStack(alignment: .top, spacing: 14) {
-                transcriptPanel
+                InsightTranscriptPanel(
+                    store: transcript,
+                    listening: state.isRunning && (state.insightEnabled || state.captionsEnabled))
                     .frame(width: 250)
                 Divider()
                 insightFeed
@@ -136,59 +141,6 @@ struct CallInsightView: View {
         }
     }
 
-    // MARK: Transcript panel
-
-    private var transcriptPanel: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Transcript")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
-                .padding(.bottom, 6)
-            if store.transcript.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "waveform.and.mic")
-                        .foregroundStyle(.quaternary)
-                    Text(state.isRunning && state.insightEnabled
-                         ? "Listening — nothing transcribed yet"
-                         : "Transcripts appear here while running")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 40)
-                Spacer()
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 7) {
-                            ForEach(store.transcript) { line in
-                                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                    Circle()
-                                        .fill(line.speaker == .them ? Color.blue : Color.green)
-                                        .frame(width: 5, height: 5)
-                                    Text(line.text)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .id(line.id)
-                            }
-                        }
-                        .padding(.bottom, 8)
-                    }
-                    .onChange(of: store.transcript.last?.id) { _, _ in
-                        if let last = store.transcript.last {
-                            proxy.scrollTo(last.id, anchor: .bottom)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // MARK: Insight feed
 
     private var insightFeed: some View {
@@ -259,6 +211,82 @@ struct CallInsightView: View {
     }
 }
 
+
+/// The shared live transcript, compact: both speakers in one chronological
+/// stream (blue = them, green = you), in-flight lines dimmed until final.
+/// Translated directions show the interpreter's text; untranslated ones the
+/// original speech.
+private struct InsightTranscriptPanel: View {
+    @ObservedObject var store: CaptionStore
+    let listening: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                Text("Transcript")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                Spacer()
+                Circle().fill(Color.blue).frame(width: 5, height: 5)
+                Text("Them")
+                Circle().fill(Color.green).frame(width: 5, height: 5)
+                    .padding(.leading, 4)
+                Text("You")
+            }
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+            .padding(.bottom, 6)
+            if store.captions.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "waveform.and.mic")
+                        .foregroundStyle(.quaternary)
+                    Text(listening
+                         ? "Listening — nothing transcribed yet"
+                         : "The live transcript appears here while running")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 40)
+                Spacer()
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 7) {
+                            ForEach(store.captions) { line in
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Circle()
+                                        .fill(line.speaker == .them ? Color.blue : Color.green)
+                                        .frame(width: 5, height: 5)
+                                    Text(line.text)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .opacity(line.isFinal ? 1.0 : 0.65)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .id(line.id)
+                            }
+                        }
+                        .padding(.bottom, 8)
+                    }
+                    .onAppear {
+                        if let last = store.captions.last {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: store.captions.last?.text) { _, _ in
+                        if let last = store.captions.last {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Compact live audio meters for the insight tab: green dot while that
 /// source is actually streaming to the APIs, bar shows level.

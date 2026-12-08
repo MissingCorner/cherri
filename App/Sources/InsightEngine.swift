@@ -22,18 +22,9 @@ final class InsightStore: ObservableObject {
         var isMemorizing = false
     }
 
-    struct TranscriptLine: Identifiable {
-        let id = UUID()
-        let date: Date
-        let speaker: Caption.Speaker
-        let text: String
-    }
-
     @Published var cards: [Card] = []
     @Published var status = ""
     @Published var docs: [Doc] = []
-    /// Raw transcribed utterances, newest last — visible proof of hearing.
-    @Published var transcript: [TranscriptLine] = []
     /// Continuously maintained summary of the whole conversation so far.
     @Published var summary = ""
 }
