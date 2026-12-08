@@ -6,76 +6,132 @@ import Vision
 /// Call Insight state observed by the insight view only.
 @MainActor
 final class InsightStore: ObservableObject {
-    struct Card: Identifiable {
+    /// A question put to the user, with replies they could give.
+    struct Answer: Identifiable {
         let id = UUID()
         let date: Date
-        let lines: [String]
+        let question: String
+        let suggestions: [String]
     }
 
     struct Doc: Identifiable {
         let id = UUID()
         let name: String
         let text: String
-        /// Compact memory brief distilled by the mini model on attach; the
+        /// Compact memory brief distilled by the light model on attach; the
         /// insight prompt uses this instead of raw (truncated) text.
         var digest: String?
         var isMemorizing = false
     }
 
-    @Published var cards: [Card] = []
+    /// Suggested answers, newest first.
+    @Published var answers: [Answer] = []
+    // The living board, revised by the deep model as the meeting develops.
+    @Published var insights: [String] = []
+    @Published var recommendations: [String] = []
+    @Published var questions: [String] = []
+    /// Running summary of the whole conversation, one bullet per line.
+    @Published var summary = ""
+    /// True while the deep model is working on answers or the board.
+    @Published var thinking = false
     @Published var status = ""
     @Published var docs: [Doc] = []
-    /// Continuously maintained summary of the whole conversation so far.
-    @Published var summary = ""
+
+    var hasOutput: Bool {
+        !answers.isEmpty || !insights.isEmpty || !recommendations.isEmpty
+            || !questions.isEmpty || !summary.isEmpty
+    }
+
+    func clearOutput() {
+        answers = []
+        insights = []
+        recommendations = []
+        questions = []
+        summary = ""
+        thinking = false
+    }
 }
 
-/// Feeds the live transcript to a chat model in cost-controlled chunks and
-/// returns short bullet insights (topics to raise, suggested answers).
+/// Call Insight engine, two tiers.
 ///
-/// Cost design, two tiers: every chunk (≤1 per 20 s, ≥120 new chars) a MINI
-/// router model answers YES/NO — "does the user need help right now?" — for
-/// a handful of tokens. Only on YES is the smart model engaged with the full
-/// documents+context prompt (kept byte-stable for OpenAI prompt caching) to
-/// write the bullets. Silence and small talk never touch the big model.
+/// Tier 1 — every finished transcript line goes to a LIGHT model, which in
+/// one small JSON reply keeps the running summary current, spots a question
+/// the user has to answer, and decides whether the moment deserves deeper
+/// thinking. Requests are serialized: lines that arrive while one is in
+/// flight ride along in the next.
+///
+/// Tier 2 — the DEEP model is engaged only on the light model's say-so:
+/// a detected question gets suggested answers (fast, its own lane so it
+/// never waits behind analysis); a meaningful development gets the board of
+/// key insights, recommendations and questions to ask revised. Its system
+/// prompt (context + documents) is byte-stable across requests for prompt
+/// caching.
 final class InsightEngine: @unchecked Sendable {
 
+    /// The living board the deep model maintains.
+    struct Board: Equatable {
+        var insights: [String] = []
+        var recommendations: [String] = []
+        var questions: [String] = []
+    }
+
     var apiKey = ""
-    /// Tier 1: cheap watcher — decides if this moment needs help at all.
-    var routerModel = "gpt-5-mini"
-    /// Tier 2: engaged only when the router says YES — writes the bullets.
-    var smartModel = "gpt-5"
+    /// Tier 1: reads every line — summary, question detection, escalation.
+    var lightModel = "gpt-5-mini"
+    /// Tier 2: answers and the insight board, only when tier 1 asks for it.
+    var deepModel = "gpt-5"
     var userLanguageName = "English"
+    /// Chat Completions endpoint (overridable for a proxy or a test server).
+    var endpoint = URL(string: "https://api.openai.com/v1/chat/completions")!
 
-    var onInsight: (([String]) -> Void)?
+    /// Updated running summary bullets (light model).
+    var onSummary: (([String]) -> Void)?
+    /// Revised insights / recommendations / questions to ask (deep model).
+    var onBoard: ((Board) -> Void)?
+    /// A question was put to the user: (question, suggested answers).
+    var onAnswer: ((String, [String]) -> Void)?
+    /// True while the deep model is working.
+    var onThinking: ((Bool) -> Void)?
+    /// Problems worth showing; empty string clears.
     var onStatus: ((String) -> Void)?
-    /// Updated running summary of the conversation (mini model, continuous).
-    var onSummary: ((String) -> Void)?
 
+    // Everything below is owned by `queue`.
     private let queue = DispatchQueue(label: "cherri.insight")
-    private var timer: Timer?
-    private var systemPrompt = ""
-    private var pending = ""        // new speech since the last request
-    private var recent = ""         // rolling conversation window
-    private var lastSent = Date.distantPast
-    private var inFlight = false
     private var running = false
-    private var totalIngestedChars = 0
-    private var sentFirstCard = false
-    // Running conversation summary: folded forward by the mini model so long
-    // meetings keep context beyond the short rolling window.
-    private var conversationSummary = ""
-    private var summaryPending = ""
-    private var summaryInFlight = false
+    /// Bumped on every start/stop so replies from an old session are dropped.
+    private var generation = 0
+    private var deepSystemPrompt = ""
+    private var summary: [String] = []
+    private var board = Board()
+    private var recent: [String] = []       // lines already triaged, oldest first
+    private var pending: [String] = []      // new lines the light model hasn't seen
+    private var ingestedChars = 0
+    private var triageInFlight = false
+    private var questionQueue: [String] = []
+    private var lastQuestionKey = ""
+    private var answerInFlight = false
+    private var boardWanted = false
+    private var boardInFlight = false
+    private var boardBuilt = false
+    private var boardTimerArmed = false
+    private var lastBoardAt = Date.distantPast
+    private var thinking = false
+    private var lastStatus = ""
 
-    private static let minInterval: TimeInterval = 20
-    private static let minNewChars = 120
-    private static let recentWindowChars = 2500
+    /// A lone "Yeah." isn't worth a request — it rides along with the next
+    /// line (counted with its "Them: " label). A question always goes.
+    private static let minBatchChars = 30
+    private static let recentWindowChars = 3000
+    /// The first board appears once there is this much conversation, even
+    /// if the light model hasn't asked for one yet.
+    private static let firstBoardChars = 240
+    /// Board revisions are spaced out; answers are never delayed.
+    private static let boardMinGap: TimeInterval = 15
 
     // MARK: Lifecycle
 
-    /// Builds the stable system prompt (kept identical across requests for
-    /// prompt caching) and starts the tick timer. Docs with a digest use it
-    /// (full coverage, compact); undigested docs fall back to raw prefix.
+    /// Docs with a digest use it (full coverage, compact); undigested docs
+    /// fall back to a raw prefix.
     func start(context: String, docs: [(name: String, text: String, digest: String?)]) {
         var docsBlock = ""
         for doc in docs {
@@ -83,21 +139,35 @@ final class InsightEngine: @unchecked Sendable {
             docsBlock += "\n--- Document memory: \(doc.name) ---\n\(content)\n"
         }
         let contextBlock = String(context.prefix(1500))
+        let language = userLanguageName
 
-        systemPrompt = """
-        You are Call Insight, a silent copilot for the user (the transcript \
-        speaker labeled "You") during a live meeting. You never speak in the \
-        meeting; you write short cues that help the user continue their \
-        current conversation.
+        let prompt = """
+        You are Call Insight, a silent copilot for the user during a live \
+        meeting. In the transcript the user is the speaker labeled "You"; \
+        "Them" is everyone else; "Speaker" is a shared microphone that \
+        could be either side — judge from the content. You never speak in \
+        the meeting; you write short cues the user can read at a glance. \
+        Write in \(language). Be specific to THIS conversation — nothing \
+        generic. Ground what you say in the meeting context and documents \
+        below whenever they are relevant.
 
-        Respond with 3 to 6 bullets, each on its own line starting with \
-        "- ", each at most 12 words, written in \(userLanguageName). \
-        Prioritize in this order:
-        1. Suggested answers or replies to the question/topic on the table.
-        2. Sharp follow-up questions or next topics worth raising.
-        3. Facts from the documents/context relevant RIGHT NOW.
-        No headers, no preamble, no repetition of earlier bullets, nothing \
-        generic. If nothing useful can be said, reply with exactly: -
+        You get one of two tasks and always reply with a single JSON object.
+
+        TASK "answer" — a question was put to the user. Reply \
+        {"answers": [...]}: 2 to 4 replies the user could say right now, \
+        best first, each at most 24 words, ready to speak. If the answer \
+        is not knowable from the context, say what to check or how to \
+        buy time.
+
+        TASK "board" — revise the living board. Reply \
+        {"insights": [...], "recommendations": [...], "questions": [...]}:
+        - insights: what matters in the meeting so far — what is implied, \
+        risks, where it is heading.
+        - recommendations: concrete things the user should do or say next.
+        - questions: sharp questions the user should ask.
+        At most 4 items per list, each at most 18 words. You are given the \
+        current board: keep items that still hold, drop stale ones, add \
+        new ones, most important first.
 
         MEETING CONTEXT (from the user):
         \(contextBlock.isEmpty ? "(none)" : contextBlock)
@@ -106,38 +176,42 @@ final class InsightEngine: @unchecked Sendable {
         \(docsBlock.isEmpty ? "(none)" : docsBlock)
         """
 
-        queue.sync {
-            pending = ""
-            recent = ""
-            lastSent = .distantPast
-            inFlight = false
-            totalIngestedChars = 0
-            sentFirstCard = false
-            conversationSummary = ""
-            summaryPending = ""
-            summaryInFlight = false
+        queue.async { [self] in
+            generation += 1
+            running = true
+            deepSystemPrompt = prompt
+            summary = []
+            board = Board()
+            recent = []
+            pending = []
+            ingestedChars = 0
+            triageInFlight = false
+            questionQueue = []
+            lastQuestionKey = ""
+            answerInFlight = false
+            boardWanted = false
+            boardInFlight = false
+            boardBuilt = false
+            boardTimerArmed = false
+            lastBoardAt = .distantPast
+            setThinking()
+            status("")
         }
-        running = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.running else { return }
-            self.timer?.invalidate()
-            self.timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-                self?.tick()
-            }
-        }
-        onStatus?("Live insights on — updates every ~20 s while people talk")
     }
 
     func stop() {
-        running = false
-        DispatchQueue.main.async { [weak self] in
-            self?.timer?.invalidate()
-            self?.timer = nil
+        queue.async { [self] in
+            guard running else { return }
+            running = false
+            generation += 1
+            answerInFlight = false
+            boardInFlight = false
+            setThinking()
         }
     }
 
     /// One-time distillation of an attached document into a memory brief,
-    /// done by the mini model the moment the file is added.
+    /// done by the light model the moment the file is added.
     func memorize(name: String, text: String, completion: @escaping (String?) -> Void) {
         guard !apiKey.isEmpty else {
             completion(nil)
@@ -151,11 +225,13 @@ final class InsightEngine: @unchecked Sendable {
         commitments or asks; risks or weak points; and 3 likely questions \
         with their answers (as "Q → A" lines). No preamble, no headers.
         """
-        chat(model: routerModel,
+        chat(model: lightModel,
              system: system,
              user: "Document \"\(name)\":\n\(String(text.prefix(24000)))",
              maxTokens: 1500,
-             reasoningEffort: "low") { result in
+             reasoningEffort: "low",
+             json: false,
+             timeout: 40) { result in
             switch result {
             case .success(let content):
                 completion(content.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -165,166 +241,293 @@ final class InsightEngine: @unchecked Sendable {
         }
     }
 
-    /// Feed one finalized transcript sentence.
+    /// Feed one finished transcript line. Every line reaches the light model.
     func ingest(speaker: String, line: String) {
-        guard running else { return }
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        queue.async { [weak self] in
-            self?.pending += "\n\(speaker): \(trimmed)"
-            self?.summaryPending += "\n\(speaker): \(trimmed)"
-            self?.totalIngestedChars += trimmed.count
+        queue.async { [self] in
+            guard running else { return }
+            pending.append("\(speaker): \(trimmed)")
+            ingestedChars += trimmed.count
+            pumpTriage()
         }
     }
 
-    // MARK: Chunked requests
+    // MARK: Tier 1 — light model on every line
 
-    private func tick() {
-        queue.async { [weak self] in
-            guard let self, self.running else { return }
-            self.foldSummaryIfNeeded()
-            guard !self.inFlight else { return }
-            guard Date().timeIntervalSince(self.lastSent) >= Self.minInterval else { return }
-            let newText = self.pending.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard newText.count >= Self.minNewChars else {
-                if self.totalIngestedChars == 0 {
-                    self.onStatus?("Listening — no speech transcribed yet (check the mic isn't muted and people are talking)")
-                }
-                return
-            }
-
-            self.recent += self.pending
-            if self.recent.count > Self.recentWindowChars {
-                self.recent = String(self.recent.suffix(Self.recentWindowChars))
-            }
-            self.pending = ""
-            self.lastSent = Date()
-            self.inFlight = true
-            self.request(recent: self.recent, latest: newText)
+    private func pumpTriage() {
+        guard running, !triageInFlight, !pending.isEmpty else { return }
+        let batchChars = pending.reduce(0) { $0 + $1.count }
+        guard batchChars >= Self.minBatchChars
+                || pending.contains(where: { $0.contains("?") || $0.contains("？") }) else { return }
+        guard !apiKey.isEmpty else {
+            status("Insights need the OpenAI API key")
+            return
         }
-    }
 
-    /// Folds accumulated speech into the running summary (mini model) once
-    /// enough has piled up. Keeps decisions, numbers, names, open questions.
-    private func foldSummaryIfNeeded() {
-        guard !summaryInFlight, summaryPending.count > 900, !apiKey.isEmpty else { return }
-        let excerpt = summaryPending
-        summaryPending = ""
-        summaryInFlight = true
+        let newLines = pending
+        pending = []
+        let earlier = recentText(limit: 1800)
+        recent.append(contentsOf: newLines)
+        trimRecent()
+        triageInFlight = true
+        let gen = generation
+
         let system = """
-        You maintain the running summary of a live meeting. Merge the \
-        existing summary with the new excerpt into ONE updated summary: at \
-        most 10 lines, each starting with "- ", each at most 14 words, in \
+        You follow a live meeting transcript for the user. The user is the \
+        speaker labeled "You"; "Them" is everyone else; "Speaker" is a \
+        shared microphone that could be either side — judge from content. \
+        After each batch of NEW LINES reply with one JSON object:
+        {"summary": [...] or null, "question": "..." or null, "deep": true or false}
+
+        summary — the running summary of the whole meeting updated with the \
+        new lines: at most 8 bullets, each at most 14 words, in \
         \(userLanguageName). Keep decisions, commitments, numbers, names, \
-        open questions, and the current topic. Drop small talk. No preamble.
+        open questions and the current topic; drop small talk. Use null \
+        when the new lines add nothing worth recording.
+
+        question — if the NEW LINES put a question or request to the user \
+        that the user now has to answer, restate it in one short sentence \
+        in \(userLanguageName). Otherwise null: not for questions the user \
+        asked, rhetorical questions, or ones already answered.
+
+        deep — true when deeper analysis would help the user right now: an \
+        objection or pushback; a decision, price or commitment on the \
+        table; a claim worth checking; a new topic or important turn; or \
+        the user seems stuck. false for greetings, small talk, logistics, \
+        filler, or when nothing has really changed.
         """
         let user = """
-        Existing summary:
-        \(conversationSummary.isEmpty ? "(none)" : conversationSummary)
+        Running summary:
+        \(summary.isEmpty ? "(none yet)" : Self.bullets(summary))
 
-        New excerpt:
-        \(excerpt)
+        Earlier conversation (oldest first):
+        \(earlier.isEmpty ? "(none)" : earlier)
+
+        NEW LINES:
+        \(newLines.joined(separator: "\n"))
         """
-        chat(model: routerModel, system: system, user: user,
-             maxTokens: 900, reasoningEffort: "minimal") { [weak self] result in
+        chat(model: lightModel, system: system, user: user,
+             maxTokens: 900, reasoningEffort: "minimal", json: true, timeout: 20) { [weak self] result in
             guard let self else { return }
             self.queue.async {
-                self.summaryInFlight = false
-                if case .success(let content) = result {
-                    let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        self.conversationSummary = trimmed
-                        self.onSummary?(trimmed)
+                guard gen == self.generation else { return }
+                self.triageInFlight = false
+                switch result {
+                case .failure(let message):
+                    self.status("Insight failed: \(message)")
+                    // Don't hammer a failing API; lines keep collecting.
+                    self.queue.asyncAfter(deadline: .now() + 5) {
+                        guard gen == self.generation else { return }
+                        self.pumpTriage()
+                    }
+                case .success(let content):
+                    self.status("")
+                    self.applyTriage(content)
+                    self.pumpTriage()
+                }
+            }
+        }
+    }
+
+    private func applyTriage(_ content: String) {
+        guard let reply = Self.jsonObject(content) else { return }
+
+        let updated = Self.strings(reply["summary"], limit: 8)
+        if !updated.isEmpty, updated != summary {
+            summary = updated
+            onSummary?(updated)
+        }
+
+        if let question = (reply["question"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !question.isEmpty, question.lowercased() != "null" {
+            let key = question.lowercased().filter { $0.isLetter || $0.isNumber }
+            if key != lastQuestionKey {
+                lastQuestionKey = key
+                questionQueue.append(question)
+                // Stay current: if the user is being peppered, answer the latest.
+                if questionQueue.count > 2 { questionQueue.removeFirst() }
+            }
+        }
+
+        let deep = (reply["deep"] as? Bool) ?? false
+        if deep || (!boardBuilt && ingestedChars >= Self.firstBoardChars) {
+            boardWanted = true
+        }
+        pumpAnswer()
+        pumpBoard()
+    }
+
+    // MARK: Tier 2 — deep model, only when asked for
+
+    private func pumpAnswer() {
+        guard running, !answerInFlight, !questionQueue.isEmpty else { return }
+        let question = questionQueue.removeFirst()
+        answerInFlight = true
+        setThinking()
+        let gen = generation
+        let user = """
+        TASK: answer
+
+        \(conversationBlock())
+
+        QUESTION PUT TO THE USER:
+        \(question)
+        """
+        // Minimal reasoning: an answer that arrives late is no answer.
+        chat(model: deepModel, system: deepSystemPrompt, user: user,
+             maxTokens: 1500, reasoningEffort: "minimal", json: true, timeout: 40) { [weak self] result in
+            guard let self else { return }
+            self.queue.async {
+                guard gen == self.generation else { return }
+                self.answerInFlight = false
+                self.setThinking()
+                switch result {
+                case .failure(let message):
+                    self.status("Answer suggestions failed: \(message)")
+                case .success(let content):
+                    let answers = Self.strings(Self.jsonObject(content)?["answers"], limit: 4)
+                    if !answers.isEmpty {
+                        self.onAnswer?(question, answers)
                     }
                 }
+                self.pumpAnswer()
             }
         }
     }
 
-    private func request(recent: String, latest: String) {
-        guard !apiKey.isEmpty else {
-            inFlight = false
-            onStatus?("Insights need the OpenAI API key")
+    private func pumpBoard() {
+        guard running, boardWanted, !boardInFlight else { return }
+        let wait = Self.boardMinGap - Date().timeIntervalSince(lastBoardAt)
+        if wait > 0 {
+            guard !boardTimerArmed else { return }
+            boardTimerArmed = true
+            let gen = generation
+            queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                guard let self, gen == self.generation else { return }
+                self.boardTimerArmed = false
+                self.pumpBoard()
+            }
             return
         }
+        boardWanted = false
+        boardInFlight = true
+        lastBoardAt = Date()
+        setThinking()
+        let gen = generation
+        let user = """
+        TASK: board
 
-        // The very first chunk always produces a card so the feed shows life;
-        // from then on the router gates the smart model.
-        if !sentFirstCard {
-            sentFirstCard = true
-            generate(recent: recent, latest: latest)
-            return
-        }
+        \(conversationBlock())
 
-        // Tier 1: the mini router decides whether to engage the smart model.
-        let routerSystem = """
-        You watch a live meeting transcript to decide if the user (the \
-        speaker labeled "You") needs help RIGHT NOW. Reply with exactly one \
-        word: YES or NO.
-        YES only when: a question or request is directed at the user; an \
-        objection or pushback needs answering; a decision, price, or \
-        commitment is on the table; a factual claim should be checked; or \
-        the user seems stuck for an answer.
-        Also YES if the user just spoke and could use follow-up points, or \
-        if you are uncertain.
-        NO only for clear greetings, small talk, or logistics.
+        CURRENT BOARD:
+        insights:
+        \(board.insights.isEmpty ? "(none)" : Self.bullets(board.insights))
+        recommendations:
+        \(board.recommendations.isEmpty ? "(none)" : Self.bullets(board.recommendations))
+        questions:
+        \(board.questions.isEmpty ? "(none)" : Self.bullets(board.questions))
         """
-        chat(model: routerModel,
-             system: routerSystem,
-             user: "Newest exchange:\n\(latest)",
-             maxTokens: 256,
-             reasoningEffort: "minimal") { [weak self] result in
+        chat(model: deepModel, system: deepSystemPrompt, user: user,
+             maxTokens: 3000, reasoningEffort: "low", json: true, timeout: 60) { [weak self] result in
             guard let self else { return }
-            switch result {
-            case .failure(let message):
-                self.queue.async { self.inFlight = false }
-                self.onStatus?("Insight router failed: \(message)")
-            case .success(let content):
-                if content.uppercased().contains("YES") {
-                    self.generate(recent: recent, latest: latest)
-                } else {
-                    self.queue.async { self.inFlight = false }
-                    self.onStatus?("Watching — nothing needs you right now")
+            self.queue.async {
+                guard gen == self.generation else { return }
+                self.boardInFlight = false
+                self.setThinking()
+                switch result {
+                case .failure(let message):
+                    self.status("Insight board failed: \(message)")
+                case .success(let content):
+                    if let reply = Self.jsonObject(content) {
+                        let revised = Board(
+                            insights: Self.strings(reply["insights"], limit: 4),
+                            recommendations: Self.strings(reply["recommendations"], limit: 4),
+                            questions: Self.strings(reply["questions"], limit: 4))
+                        self.boardBuilt = true
+                        if revised != self.board {
+                            self.board = revised
+                            self.onBoard?(revised)
+                        }
+                    }
                 }
+                self.pumpBoard()
             }
         }
     }
 
-    /// Tier 2: the smart model writes the actual bullets.
-    private func generate(recent: String, latest: String) {
-        let summaryBlock = conversationSummary.isEmpty
-            ? "" : "Running summary of the meeting so far:\n\(conversationSummary)\n\n"
-        let userPrompt = """
-        \(summaryBlock)Recent conversation (oldest first):
-        \(recent)
+    // MARK: Helpers (queue-owned state)
 
-        Newest exchange (react to this):
-        \(latest)
+    private func conversationBlock() -> String {
         """
-        onStatus?("Thinking…")
-        chat(model: smartModel,
-             system: systemPrompt,
-             user: userPrompt,
-             maxTokens: 2000,
-             reasoningEffort: "low") { [weak self] result in
-            guard let self else { return }
-            self.queue.async { self.inFlight = false }
-            switch result {
-            case .failure(let message):
-                self.onStatus?("Insight failed: \(message)")
-            case .success(let content):
-                let bullets = content
-                    .split(separator: "\n")
-                    .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t")) }
-                    .filter { !$0.isEmpty && $0 != "-" }
-                guard !bullets.isEmpty else {
-                    self.onStatus?("")
-                    return
-                }
-                self.onInsight?(bullets)
-                self.onStatus?("")
-            }
+        RUNNING SUMMARY:
+        \(summary.isEmpty ? "(none yet)" : Self.bullets(summary))
+
+        RECENT CONVERSATION (oldest first):
+        \(recentText(limit: Self.recentWindowChars))
+        """
+    }
+
+    /// The newest already-seen lines that fit in `limit` characters.
+    private func recentText(limit: Int) -> String {
+        var taken: [String] = []
+        var count = 0
+        for line in recent.reversed() {
+            count += line.count + 1
+            if count > limit, !taken.isEmpty { break }
+            taken.append(line)
         }
+        return taken.reversed().joined(separator: "\n")
+    }
+
+    private func trimRecent() {
+        var count = recent.reduce(0) { $0 + $1.count + 1 }
+        while count > Self.recentWindowChars, recent.count > 1 {
+            count -= recent.removeFirst().count + 1
+        }
+    }
+
+    private func setThinking() {
+        let now = running && (answerInFlight || boardInFlight)
+        guard now != thinking else { return }
+        thinking = now
+        onThinking?(now)
+    }
+
+    private func status(_ message: String) {
+        guard message != lastStatus else { return }
+        lastStatus = message
+        onStatus?(message)
+    }
+
+    private static func bullets(_ lines: [String]) -> String {
+        lines.map { "- \($0)" }.joined(separator: "\n")
+    }
+
+    /// Lenient: models sometimes wrap the object in a code fence or prose.
+    static func jsonObject(_ content: String) -> [String: Any]? {
+        guard let start = content.firstIndex(of: "{"),
+              let end = content.lastIndex(of: "}"), start < end else { return nil }
+        let data = Data(content[start...end].utf8)
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    /// A JSON list of strings (or, leniently, one newline-separated string)
+    /// as clean bullet texts.
+    static func strings(_ value: Any?, limit: Int) -> [String] {
+        let raw: [String]
+        if let list = value as? [Any] {
+            raw = list.compactMap { $0 as? String }
+        } else if let text = value as? String {
+            raw = text.split(separator: "\n").map(String.init)
+        } else {
+            raw = []
+        }
+        return Array(raw
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•*\t\n")) }
+            .filter { !$0.isEmpty }
+            .prefix(limit))
     }
 
     private enum ChatResult {
@@ -334,13 +537,14 @@ final class InsightEngine: @unchecked Sendable {
 
     private func chat(model: String, system: String, user: String,
                       maxTokens: Int, reasoningEffort: String,
+                      json: Bool, timeout: TimeInterval,
                       completion: @escaping (ChatResult) -> Void) {
-        var request = URLRequest(url: URL(string: "https://api.openai.com/v1/chat/completions")!)
+        var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 25
-        let body: [String: Any] = [
+        request.timeoutInterval = timeout
+        var body: [String: Any] = [
             "model": model,
             "messages": [
                 ["role": "system", "content": system],
@@ -349,6 +553,9 @@ final class InsightEngine: @unchecked Sendable {
             "max_completion_tokens": maxTokens,
             "reasoning_effort": reasoningEffort,
         ]
+        if json {
+            body["response_format"] = ["type": "json_object"]
+        }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         URLSession.shared.dataTask(with: request) { data, _, error in

@@ -163,17 +163,29 @@ final class AppState: ObservableObject {
     private func startInsightEngine() {
         insightEngine.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         insightEngine.userLanguageName = Self.languageName(for: userLanguageCode)
-        insightEngine.onInsight = { [weak self] lines in
+        insightEngine.onSummary = { [weak self] bullets in
+            Task { @MainActor in self?.insightStore.summary = bullets.joined(separator: "\n") }
+        }
+        insightEngine.onBoard = { [weak self] board in
             Task { @MainActor in
-                guard let self else { return }
-                self.insightStore.cards.insert(.init(date: Date(), lines: lines), at: 0)
-                if self.insightStore.cards.count > 12 {
-                    self.insightStore.cards.removeLast(self.insightStore.cards.count - 12)
+                guard let store = self?.insightStore else { return }
+                store.insights = board.insights
+                store.recommendations = board.recommendations
+                store.questions = board.questions
+            }
+        }
+        insightEngine.onAnswer = { [weak self] question, suggestions in
+            Task { @MainActor in
+                guard let store = self?.insightStore else { return }
+                store.answers.insert(
+                    .init(date: Date(), question: question, suggestions: suggestions), at: 0)
+                if store.answers.count > 8 {
+                    store.answers.removeLast(store.answers.count - 8)
                 }
             }
         }
-        insightEngine.onSummary = { [weak self] summary in
-            Task { @MainActor in self?.insightStore.summary = summary }
+        insightEngine.onThinking = { [weak self] thinking in
+            Task { @MainActor in self?.insightStore.thinking = thinking }
         }
         insightEngine.onStatus = { [weak self] message in
             Task { @MainActor in
@@ -341,8 +353,15 @@ final class AppState: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.appendStatus(line)
+                // Only transcription trouble belongs in the insight status;
+                // the routine "connected / ready" lines clear it.
                 if line.contains("transcription") {
-                    self.insightStore.status = line
+                    let routine = line.contains("connected") || line.contains("session ready")
+                    if !routine {
+                        self.insightStore.status = line
+                    } else if self.insightStore.status.contains("transcription") {
+                        self.insightStore.status = ""
+                    }
                 }
             }
         }
@@ -485,7 +504,7 @@ final class AppState: ObservableObject {
         saveAPIKey()
         micMuted = false
         captionStore.captions.removeAll()
-        insightStore.summary = ""
+        insightStore.clearOutput()
         liveCaptionIndex.removeAll()
 
         let config = InterpreterPipeline.Config(
@@ -638,9 +657,10 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func feedInsight(speaker: Caption.Speaker, text: String) {
+    private func feedInsight(speaker: Caption.Speaker, text: String, sharedMic: Bool = false) {
         guard insightEnabled else { return }
-        insightEngine.ingest(speaker: speaker == .you ? "You" : "Them", line: text)
+        let label = sharedMic ? "Speaker" : (speaker == .you ? "You" : "Them")
+        insightEngine.ingest(speaker: label, line: text)
     }
 
     private static func endsSentence(_ text: String) -> Bool {
@@ -690,7 +710,9 @@ final class AppState: ObservableObject {
         guard !trimmed.isEmpty else { return }
         captionStore.captions.append(
             Caption(speaker: speaker, text: trimmed, isFinal: true, isTranslation: false))
-        feedInsight(speaker: speaker, text: trimmed)
+        // In-person Live mode has one shared mic: these lines could be
+        // either side, so don't tell the engine they are the user's.
+        feedInsight(speaker: speaker, text: trimmed, sharedMic: liveMode)
         trimCaptions()
     }
 

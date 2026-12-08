@@ -95,7 +95,24 @@ icon, to float the translation as subtitles above every window — full-screen
 meeting apps included. Drag the box anywhere; hover it for − / + text size,
 text color, the resize corner (bottom right), and close. Position, size, and
 style are remembered. In meeting mode it shows the other side's speech; in
-Live mode, both directions.
+Live mode, both directions. It shows only the latest line by default;
+**Earlier lines kept** in Settings (0–5) keeps previous lines above it.
+
+## Call Insight
+
+The **Call Insight** tab is a silent copilot for the meeting. Turn on **Live
+insights**, optionally add files and pre-context, and Start. It reads the same
+transcript as the Live captions:
+
+- A light model (`gpt-5-mini`) sees every finished line. It keeps the
+  **Meeting so far** summary current, spots questions put to you, and decides
+  whether the moment needs deeper thinking.
+- The deeper model (`gpt-5`) is called only then: a detected question gets
+  **Suggested answers** (orange cards, newest on top); a meaningful turn in
+  the discussion revises the board of **Key insights**, **Recommendations**
+  and **Questions to ask**.
+
+Insights always use the OpenAI key, whichever provider translates.
 
 ## Translation providers & engines
 

@@ -1,8 +1,10 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Call Insight tab: pre-load documents and context, then get short live
-/// bullets (topics to raise, suggested answers) while the meeting runs.
+/// Call Insight tab: pre-load documents and context, then follow the
+/// meeting live — suggested answers when a question is put to you, plus a
+/// running summary and a board of key insights, recommendations and
+/// questions to ask.
 struct CallInsightView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var store: InsightStore
@@ -67,6 +69,14 @@ struct CallInsightView: View {
                     .font(.caption)
                     .foregroundStyle(.orange)
                     .lineLimit(1)
+                    .help(store.status)
+            } else if store.thinking {
+                HStack(spacing: 5) {
+                    ProgressView().controlSize(.mini)
+                    Text("Thinking…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             } else if state.insightEnabled && state.isRunning {
                 HStack(spacing: 5) {
                     Circle().fill(Color.purple).frame(width: 7, height: 7)
@@ -135,78 +145,137 @@ struct CallInsightView: View {
                             .allowsHitTesting(false)
                     }
                 }
-            Text("Files are read locally (PDF, PowerPoint, Word, image OCR), then memorized by the mini model into a compact brief the moment you add them — the brain icon means ready. A mini model watches the talk (~every 20 s, a few tokens) and engages the smarter model only when something actually needs you — a question, objection, or decision. Changes apply on the next Start.")
+            Text("Files are read locally (PDF, PowerPoint, Word, image OCR), then memorized by the light model into a compact brief the moment you add them — the brain icon means ready. The light model reads every new line: it keeps the summary current, spots questions put to you, and calls in the deeper model only for suggested answers or when the discussion needs real analysis. Changes apply on the next Start.")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
     }
 
     // MARK: Insight feed
+    //
+    // Top to bottom by urgency: answers to a question just put to you
+    // (orange), the running summary, then the living board — key insights
+    // (purple), recommendations (teal), questions to ask (indigo).
 
     private var insightFeed: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    if !store.summary.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Meeting so far")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .textCase(.uppercase)
-                            ForEach(Array(store.summary.split(separator: "\n").enumerated()), id: \.offset) { _, line in
-                                Text(line.trimmingCharacters(in: CharacterSet(charactersIn: " -•\t")))
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
-                    }
-                    if store.cards.isEmpty {
-                        VStack(spacing: 10) {
-                            Image(systemName: "lightbulb.max")
-                                .font(.system(size: 34))
-                                .foregroundStyle(.tertiary)
-                            Text(state.insightEnabled
-                                 ? "Insights appear here as the conversation develops"
-                                 : "Turn on Live insights, add your files, then Start the session")
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                ForEach(store.answers) { answer in
+                    answerCard(answer, isLatest: answer.id == store.answers.first?.id)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+                if !store.summary.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        sectionHeader("Meeting so far", symbol: "text.alignleft", color: .secondary)
+                        ForEach(Array(store.summary.split(separator: "\n").enumerated()), id: \.offset) { _, line in
+                            Text(line.trimmingCharacters(in: CharacterSet(charactersIn: " -•\t")))
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 60)
                     }
-                    ForEach(store.cards) { card in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(card.date, style: .time)
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                            ForEach(Array(card.lines.enumerated()), id: \.offset) { _, line in
-                                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                    Circle()
-                                        .fill(Color.purple.opacity(0.7))
-                                        .frame(width: 7, height: 7)
-                                        .offset(y: -3)
-                                    Text(line)
-                                        .font(.system(.title3, design: .rounded))
-                                        .lineSpacing(3)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
-                        }
-                        .padding(14)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                }
+                boardSection("Key insights", symbol: "lightbulb.fill",
+                             color: .purple, items: store.insights)
+                boardSection("Recommendations", symbol: "arrow.right.circle.fill",
+                             color: .teal, items: store.recommendations)
+                boardSection("Questions to ask", symbol: "questionmark.circle.fill",
+                             color: .indigo, items: store.questions)
+                if !store.hasOutput {
+                    VStack(spacing: 10) {
+                        Image(systemName: "lightbulb.max")
+                            .font(.system(size: 34))
+                            .foregroundStyle(.tertiary)
+                        Text(state.insightEnabled
+                             ? "Summary, insights and suggested answers appear here as the conversation develops"
+                             : "Turn on Live insights, add your files, then Start the session")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
+                }
+            }
+            .animation(.easeOut(duration: 0.3), value: store.answers.first?.id)
+            .padding(.bottom, 16)
+        }
+    }
+
+    private func sectionHeader(_ title: String, symbol: String, color: Color) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol)
+                .foregroundStyle(color)
+            Text(title)
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+        }
+        .font(.caption2.weight(.semibold))
+    }
+
+    /// A question was put to you: what you could say back. Orange so it
+    /// can't be mistaken for the slower-moving board below.
+    private func answerCard(_ answer: InsightStore.Answer, isLatest: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                sectionHeader("Suggested answers", symbol: "bubble.left.and.text.bubble.right.fill", color: .orange)
+                Spacer()
+                Text(answer.date, style: .time)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            Text(answer.question)
+                .font(.callout.italic())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            ForEach(Array(answer.suggestions.enumerated()), id: \.offset) { _, line in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 7, height: 7)
+                        .offset(y: -3)
+                    Text(line)
+                        .font(.system(isLatest ? .title3 : .body, design: .rounded))
+                        .lineSpacing(3)
+                        .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16))
-                        .id(card.id)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(isLatest ? 0.16 : 0.07), in: RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(Color.orange.opacity(isLatest ? 0.55 : 0.2), lineWidth: 1))
+        .opacity(isLatest ? 1 : 0.75)
+    }
+
+    @ViewBuilder
+    private func boardSection(_ title: String, symbol: String, color: Color, items: [String]) -> some View {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                sectionHeader(title, symbol: symbol, color: color)
+                ForEach(Array(items.enumerated()), id: \.offset) { _, line in
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Circle()
+                            .fill(color.opacity(0.8))
+                            .frame(width: 6, height: 6)
+                            .offset(y: -2)
+                        Text(line)
+                            .font(.system(.body, design: .rounded))
+                            .lineSpacing(2)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .animation(.easeOut(duration: 0.3), value: store.cards.count)
-                .padding(.bottom, 16)
             }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
         }
     }
 }
