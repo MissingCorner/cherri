@@ -98,6 +98,25 @@ style are remembered. In meeting mode it shows the other side's speech; in
 Live mode, both directions. It shows only the latest line by default;
 **Earlier lines kept** in Settings (0–5) keeps previous lines above it.
 
+## Projects & meetings
+
+Every session runs inside a **meeting**, and meetings live in **projects**.
+Pick the active meeting from the **Project › Meeting** menu at the top left
+(it also has **New Meeting** and **New Project…**); Start is refused until
+one is selected, and the selection is locked while a session runs.
+
+- A **project** has a name and a context shared by all its meetings.
+- A **meeting** has its own title, agenda and context, and permanently keeps
+  the conversation recorded while it was active — start again in the same
+  meeting and it carries on from there.
+- Call Insight sends the project context plus the meeting's agenda and
+  context to the deeper model.
+
+The **Projects** tab manages all of it: create, rename and delete projects
+and meetings, edit context and agenda, and read or copy a meeting's stored
+conversation. Data lives in `~/Library/Application Support/Cherri`
+(`projects.json` plus one `transcripts/<meeting>.jsonl` per meeting).
+
 ## Transcription only (no dubbing)
 
 Toggle **Transcription only** (⌘D, the button under the translate switches,
@@ -117,9 +136,15 @@ transcript as the Live captions:
   **Meeting so far** summary current, spots questions put to you, and decides
   whether the moment needs deeper thinking.
 - The deeper model (`gpt-5`) is called only then: a detected question gets
-  **Suggested answers** (orange cards, newest on top); a meaningful turn in
-  the discussion revises the board of **Key insights**, **Recommendations**
-  and **Questions to ask**.
+  suggested answers; a meaningful turn in the discussion adds to the board.
+
+The view has three sub-tabs. **Insights** and **Questions** are message
+boxes: each new item arrives at the bottom as its own bubble, colored by
+type — insights and recommendations in the first; questions put to you
+(orange, with suggested answers — the tab label announces new ones) and
+questions worth asking in the second. Nothing is removed: a bubble that no
+longer holds is crossed out. **Meeting so far** is the running summary. The
+**Transcript** button shows or hides the transcript panel.
 
 Insights always use the OpenAI key, whichever provider translates.
 

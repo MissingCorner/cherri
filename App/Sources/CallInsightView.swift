@@ -2,9 +2,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Call Insight tab: pre-load documents and context, then follow the
-/// meeting live — suggested answers when a question is put to you, plus a
-/// running summary and a board of key insights, recommendations and
-/// questions to ask.
+/// meeting live. Three sub-tabs: Insights and Questions are message boxes —
+/// each new insight, recommendation, question put to you (with suggested
+/// answers) or question worth asking arrives as its own typed bubble and is
+/// crossed out once it no longer holds; Meeting so far is the running
+/// summary.
 struct CallInsightView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var store: InsightStore
@@ -12,6 +14,15 @@ struct CallInsightView: View {
     /// observed, so streaming tokens only re-render the transcript panel.
     let transcript: CaptionStore
     @State private var showImporter = false
+    @AppStorage("insightShowTranscript") private var showTranscript = true
+    @AppStorage("insightSubTab") private var subTab = "insights"
+    /// How many asked questions the user has already seen on the Questions
+    /// tab — the rest are announced on the tab label.
+    @State private var seenAsked = 0
+
+    private var unseenAsked: Int {
+        subTab == "questions" ? 0 : max(0, store.asked.count - seenAsked)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -19,13 +30,40 @@ struct CallInsightView: View {
             preparation
             Divider()
             HStack(alignment: .top, spacing: 14) {
-                InsightTranscriptPanel(
-                    store: transcript,
-                    listening: state.isRunning
-                        && (state.insightEnabled || state.captionsEnabled || state.transcribeOnly))
-                    .frame(width: 250)
-                Divider()
-                insightFeed
+                if showTranscript {
+                    InsightTranscriptPanel(
+                        store: transcript,
+                        listening: state.isRunning
+                            && (state.insightEnabled || state.captionsEnabled || state.transcribeOnly))
+                        .frame(width: 250)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                    Divider()
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    Picker("", selection: $subTab) {
+                        Text("Insights").tag("insights")
+                        Text(unseenAsked > 0 ? "Questions · \(unseenAsked) new" : "Questions")
+                            .tag("questions")
+                        Text("Meeting so far").tag("summary")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 440)
+                    switch subTab {
+                    case "questions": questionsTab
+                    case "summary": summaryTab
+                    default: insightsTab
+                    }
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: showTranscript)
+            .onAppear { if subTab == "questions" { seenAsked = store.asked.count } }
+            .onChange(of: subTab) { _, tab in
+                if tab == "questions" { seenAsked = store.asked.count }
+            }
+            .onChange(of: store.asked.count) { _, count in
+                // A new session starts the count over.
+                if subTab == "questions" || count < seenAsked { seenAsked = subTab == "questions" ? count : 0 }
             }
         }
         .padding(.horizontal, 20)
@@ -60,6 +98,15 @@ struct CallInsightView: View {
                 Label("Add files", systemImage: "paperclip")
             }
             .buttonStyle(.glass)
+
+            Button {
+                showTranscript.toggle()
+            } label: {
+                Label("Transcript", systemImage: showTranscript ? "text.bubble.fill" : "text.bubble")
+            }
+            .buttonStyle(.glass)
+            .tint(showTranscript ? .blue : nil)
+            .help(showTranscript ? "Hide the transcript panel" : "Show the transcript panel")
 
             Spacer()
 
@@ -130,154 +177,314 @@ struct CallInsightView: View {
                 }
             }
 
-            TextEditor(text: $state.insightContext)
-                .font(.callout)
-                .frame(height: 64)
-                .scrollContentBackground(.hidden)
-                .padding(8)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(alignment: .topLeading) {
-                    if state.insightContext.isEmpty {
-                        Text("Pre-context: what this meeting is about, your goals, who's there, what you want out of it…")
-                            .font(.callout)
-                            .foregroundStyle(.tertiary)
-                            .padding(.top, 9)
-                            .padding(.leading, 13)
-                            .allowsHitTesting(false)
+            // The active meeting's own context, editable right here; the
+            // project context and the agenda live in the Projects tab.
+            if let project = state.projects.selectedProject,
+               let meeting = state.projects.selectedMeeting {
+                Text("\(project.name) › \(meeting.title)")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ContextEditor(text: Binding(
+                    get: { state.projects.selectedMeeting?.context ?? "" },
+                    set: { value in
+                        state.projects.updateMeeting(meeting.id, in: project.id) { $0.context = value }
+                    }))
+                    .frame(height: 64)
+                    .overlay(alignment: .topLeading) {
+                        if meeting.context.isEmpty {
+                            Text("Meeting context: what this meeting is about, your goals, who's there, what you want out of it…")
+                                .font(.callout)
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 9)
+                                .padding(.leading, 13)
+                                .allowsHitTesting(false)
+                        }
                     }
-                }
-            Text("Files are read locally (PDF, PowerPoint, Word, image OCR), then memorized by the light model into a compact brief the moment you add them — the brain icon means ready. The light model reads every new line: it keeps the summary current, spots questions put to you, and calls in the deeper model only for suggested answers or when the discussion needs real analysis. Changes apply on the next Start.")
+            } else {
+                Label("Select or create a meeting at the top left — insights use its agenda and context, plus the project's.",
+                      systemImage: "folder.badge.plus")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
+            Text("Files are read locally (PDF, PowerPoint, Word, image OCR), then memorized by the light model into a compact brief the moment you add them — the brain icon means ready. The light model reads every new line: it keeps the summary current, spots questions put to you, and calls in the deeper model only for suggested answers or when the discussion needs real analysis. The project's context and this meeting's agenda and context are sent with every deeper-model request. Changes apply on the next Start.")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
     }
 
-    // MARK: Insight feed
-    //
-    // Top to bottom by urgency: answers to a question just put to you
-    // (orange), the running summary, then the living board — key insights
-    // (purple), recommendations (teal), questions to ask (indigo).
+    // MARK: Streams — Insights and Questions are message boxes
 
-    private var insightFeed: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                ForEach(store.answers) { answer in
-                    answerCard(answer, isLatest: answer.id == store.answers.first?.id)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-                if !store.summary.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        sectionHeader("Meeting so far", symbol: "text.alignleft", color: .secondary)
-                        ForEach(Array(store.summary.split(separator: "\n").enumerated()), id: \.offset) { _, line in
-                            Text(line.trimmingCharacters(in: CharacterSet(charactersIn: " -•\t")))
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
-                }
-                boardSection("Key insights", symbol: "lightbulb.fill",
-                             color: .purple, items: store.insights)
-                boardSection("Recommendations", symbol: "arrow.right.circle.fill",
-                             color: .teal, items: store.recommendations)
-                boardSection("Questions to ask", symbol: "questionmark.circle.fill",
-                             color: .indigo, items: store.questions)
-                if !store.hasOutput {
-                    VStack(spacing: 10) {
-                        Image(systemName: "lightbulb.max")
-                            .font(.system(size: 34))
-                            .foregroundStyle(.tertiary)
-                        Text(state.insightEnabled
-                             ? "Summary, insights and suggested answers appear here as the conversation develops"
-                             : "Turn on Live insights, add your files, then Start the session")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 60)
-                }
+    /// One message in a stream.
+    private enum Bubble: Identifiable {
+        case item(InsightStore.Item, InsightEngine.Kind)
+        case asked(InsightStore.Asked)
+
+        /// Session-unique and increasing, so it doubles as the sort order.
+        var id: Int {
+            switch self {
+            case .item(let item, _): return item.id
+            case .asked(let asked): return asked.id
             }
-            .animation(.easeOut(duration: 0.3), value: store.answers.first?.id)
-            .padding(.bottom, 16)
         }
     }
 
-    private func sectionHeader(_ title: String, symbol: String, color: Color) -> some View {
+    /// Key insights and recommendations, oldest first.
+    private var insightBubbles: [Bubble] {
+        (store.insights.map { Bubble.item($0, .insight) }
+            + store.recommendations.map { Bubble.item($0, .recommendation) })
+            .sorted { $0.id < $1.id }
+    }
+
+    /// Questions put to you (with answers) and questions worth asking.
+    private var questionBubbles: [Bubble] {
+        (store.asked.map { Bubble.asked($0) }
+            + store.questions.map { Bubble.item($0, .question) })
+            .sorted { $0.id < $1.id }
+    }
+
+    private var insightsTab: some View {
+        stream(insightBubbles,
+               emptySymbol: "lightbulb.max",
+               emptyText: "Key insights and recommendations drop in here, one message at a time, as the conversation develops")
+    }
+
+    private var questionsTab: some View {
+        stream(questionBubbles,
+               emptySymbol: "questionmark.bubble",
+               emptyText: "Questions put to you show up here with suggested answers, along with questions worth asking")
+    }
+
+    /// A chat-style stream: new messages are added at the bottom and the
+    /// view follows them. Nothing is removed — a message that no longer
+    /// holds stays, crossed out.
+    @ViewBuilder
+    private func stream(_ bubbles: [Bubble], emptySymbol: String, emptyText: String) -> some View {
+        let thinking = store.thinking && state.isRunning
+        if bubbles.isEmpty && !thinking {
+            VStack {
+                emptyState(
+                    symbol: emptySymbol,
+                    text: state.insightEnabled
+                        ? emptyText
+                        : "Turn on Live insights, add your files, then Start the session")
+                Spacer()
+            }
+        } else {
+            // Changes whenever something lands in the stream, including
+            // answers arriving inside an existing question bubble.
+            let version = bubbles.reduce(bubbles.count) { total, bubble in
+                if case .asked(let asked) = bubble { return total + asked.suggestions.count }
+                return total
+            }
+            let latestAsked = store.asked.first(where: { !$0.stale })?.id
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(bubbles) { bubble in
+                            bubbleRow(bubble, latestAsked: latestAsked)
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        }
+                        if thinking {
+                            thinkingBubble
+                                .transition(.opacity)
+                        }
+                        Color.clear
+                            .frame(height: 6)
+                            .id("stream-end")
+                    }
+                    .animation(.easeOut(duration: 0.25), value: version)
+                    .animation(.easeOut(duration: 0.2), value: thinking)
+                }
+                .onAppear { proxy.scrollTo("stream-end", anchor: .bottom) }
+                .onChange(of: version) { _, _ in
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        proxy.scrollTo("stream-end", anchor: .bottom)
+                    }
+                }
+                .onChange(of: thinking) { _, _ in
+                    proxy.scrollTo("stream-end", anchor: .bottom)
+                }
+            }
+        }
+    }
+
+    private func bubbleRow(_ bubble: Bubble, latestAsked: Int?) -> some View {
+        HStack(spacing: 0) {
+            switch bubble {
+            case .item(let item, let kind):
+                itemBubble(item, kind: kind)
+            case .asked(let asked):
+                askedBubble(asked, isLatest: asked.id == latestAsked)
+            }
+            Spacer(minLength: 48)
+        }
+    }
+
+    private func style(for kind: InsightEngine.Kind) -> (title: String, symbol: String, color: Color) {
+        switch kind {
+        case .insight: return ("Insight", "lightbulb.fill", .purple)
+        case .recommendation: return ("Recommendation", "arrow.right.circle.fill", .teal)
+        case .question: return ("Ask this", "questionmark.circle.fill", .indigo)
+        }
+    }
+
+    /// Message-bubble outline: tail corner at the bottom left.
+    private var bubbleShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 16, bottomLeadingRadius: 5,
+            bottomTrailingRadius: 16, topTrailingRadius: 16)
+    }
+
+    private func bubbleHeader(_ title: String, symbol: String, color: Color, date: Date) -> some View {
         HStack(spacing: 5) {
             Image(systemName: symbol)
                 .foregroundStyle(color)
             Text(title)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(color)
                 .textCase(.uppercase)
+            Text(date, style: .time)
+                .foregroundStyle(.tertiary)
+                .fontWeight(.regular)
+                .padding(.leading, 4)
         }
         .font(.caption2.weight(.semibold))
     }
 
-    /// A question was put to you: what you could say back. Orange so it
-    /// can't be mistaken for the slower-moving board below.
-    private func answerCard(_ answer: InsightStore.Answer, isLatest: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 5) {
-                sectionHeader("Suggested answers", symbol: "bubble.left.and.text.bubble.right.fill", color: .orange)
-                Spacer()
-                Text(answer.date, style: .time)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-            Text(answer.question)
-                .font(.callout.italic())
-                .foregroundStyle(.secondary)
+    /// An insight, a recommendation or a question worth asking.
+    private func itemBubble(_ item: InsightStore.Item, kind: InsightEngine.Kind) -> some View {
+        let look = style(for: kind)
+        let color = item.stale ? Color.secondary : look.color
+        return VStack(alignment: .leading, spacing: 5) {
+            bubbleHeader(item.stale ? "\(look.title) · no longer holds" : look.title,
+                         symbol: look.symbol, color: color, date: item.date)
+            Text(item.text)
+                .font(.system(.body, design: .rounded))
+                .lineSpacing(2)
+                .strikethrough(item.stale)
+                .foregroundStyle(item.stale ? .secondary : .primary)
                 .textSelection(.enabled)
-            ForEach(Array(answer.suggestions.enumerated()), id: \.offset) { _, line in
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 560, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(color.opacity(0.11), in: bubbleShape)
+        .overlay(bubbleShape.strokeBorder(color.opacity(0.22), lineWidth: 1))
+        .opacity(item.stale ? 0.6 : 1)
+    }
+
+    /// A question put to you and what you could say back. Orange so it
+    /// stands apart; crossed out once dealt with.
+    private func askedBubble(_ asked: InsightStore.Asked, isLatest: Bool) -> some View {
+        let color = asked.stale ? Color.secondary : Color.orange
+        return VStack(alignment: .leading, spacing: 8) {
+            bubbleHeader(asked.stale ? "Asked of you · dealt with" : "Asked of you",
+                         symbol: "bubble.left.and.text.bubble.right.fill",
+                         color: color, date: asked.date)
+            Text(asked.question)
+                .font(.system(.body, design: .rounded).weight(.medium))
+                .strikethrough(asked.stale)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if asked.pending {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Writing suggested answers…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ForEach(Array(asked.suggestions.enumerated()), id: \.offset) { _, line in
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Circle()
-                        .fill(Color.orange)
+                        .fill(color)
                         .frame(width: 7, height: 7)
                         .offset(y: -3)
                     Text(line)
                         .font(.system(isLatest ? .title3 : .body, design: .rounded))
                         .lineSpacing(3)
+                        .strikethrough(asked.stale)
                         .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(isLatest ? 0.16 : 0.07), in: RoundedRectangle(cornerRadius: 16))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .strokeBorder(Color.orange.opacity(isLatest ? 0.55 : 0.2), lineWidth: 1))
-        .opacity(isLatest ? 1 : 0.75)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 620, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(color.opacity(isLatest ? 0.18 : 0.09), in: bubbleShape)
+        .overlay(bubbleShape.strokeBorder(color.opacity(isLatest ? 0.55 : 0.22), lineWidth: 1))
+        .opacity(asked.stale ? 0.6 : 1)
     }
 
-    @ViewBuilder
-    private func boardSection(_ title: String, symbol: String, color: Color, items: [String]) -> some View {
-        if !items.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                sectionHeader(title, symbol: symbol, color: color)
-                ForEach(Array(items.enumerated()), id: \.offset) { _, line in
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Circle()
-                            .fill(color.opacity(0.8))
-                            .frame(width: 6, height: 6)
-                            .offset(y: -2)
-                        Text(line)
-                            .font(.system(.body, design: .rounded))
-                            .lineSpacing(2)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+    /// Shown at the end of the stream while the deeper model is working.
+    private var thinkingBubble: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.mini)
+            Text("Thinking…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.secondary.opacity(0.1), in: bubbleShape)
+    }
+
+    // MARK: Meeting so far tab — the running summary
+
+    private var summaryLines: [String] {
+        store.summary.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " -•\t")) }
+            .filter { !$0.isEmpty }
+    }
+
+    private var summaryTab: some View {
+        ScrollView {
+            if summaryLines.isEmpty {
+                emptyState(
+                    symbol: "text.alignleft",
+                    text: state.insightEnabled
+                        ? "A running summary of the meeting is kept here, rewritten as the conversation moves on"
+                        : "Turn on Live insights, add your files, then Start the session")
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(summaryLines.enumerated()), id: \.offset) { _, line in
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Circle()
+                                .fill(Color.secondary.opacity(0.5))
+                                .frame(width: 6, height: 6)
+                                .offset(y: -2)
+                            Text(line)
+                                .font(.system(.body, design: .rounded))
+                                .lineSpacing(2)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                 }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
+                .padding(.bottom, 16)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
         }
+    }
+
+    private func emptyState(symbol: String, text: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 34))
+                .foregroundStyle(.tertiary)
+            Text(text)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 60)
     }
 }
 

@@ -6,12 +6,24 @@ import Vision
 /// Call Insight state observed by the insight view only.
 @MainActor
 final class InsightStore: ObservableObject {
+    /// One entry on the board. Entries are only ever added; one that no
+    /// longer holds is marked stale and drawn crossed out.
+    struct Item: Identifiable {
+        let id: Int
+        let date: Date
+        let text: String
+        var stale = false
+    }
+
     /// A question put to the user, with replies they could give.
-    struct Answer: Identifiable {
-        let id = UUID()
+    struct Asked: Identifiable {
+        let id: Int
         let date: Date
         let question: String
-        let suggestions: [String]
+        var suggestions: [String] = []
+        /// Suggestions are still being written.
+        var pending = true
+        var stale = false
     }
 
     struct Doc: Identifiable {
@@ -24,12 +36,13 @@ final class InsightStore: ObservableObject {
         var isMemorizing = false
     }
 
-    /// Suggested answers, newest first.
-    @Published var answers: [Answer] = []
-    // The living board, revised by the deep model as the meeting develops.
-    @Published var insights: [String] = []
-    @Published var recommendations: [String] = []
-    @Published var questions: [String] = []
+    // Everything below is newest first.
+    @Published var insights: [Item] = []
+    @Published var recommendations: [Item] = []
+    /// Questions the user should ask.
+    @Published var questions: [Item] = []
+    /// Questions put to the user, with suggested answers.
+    @Published var asked: [Asked] = []
     /// Running summary of the whole conversation, one bullet per line.
     @Published var summary = ""
     /// True while the deep model is working on answers or the board.
@@ -37,18 +50,39 @@ final class InsightStore: ObservableObject {
     @Published var status = ""
     @Published var docs: [Doc] = []
 
-    var hasOutput: Bool {
-        !answers.isEmpty || !insights.isEmpty || !recommendations.isEmpty
-            || !questions.isEmpty || !summary.isEmpty
-    }
-
     func clearOutput() {
-        answers = []
         insights = []
         recommendations = []
         questions = []
+        asked = []
         summary = ""
         thinking = false
+    }
+
+    func add(_ items: [InsightEngine.Item]) {
+        let now = Date()
+        for item in items {
+            let entry = Item(id: item.id, date: now, text: item.text)
+            switch item.kind {
+            case .insight: insights.insert(entry, at: 0)
+            case .recommendation: recommendations.insert(entry, at: 0)
+            case .question: questions.insert(entry, at: 0)
+            }
+        }
+    }
+
+    func retire(_ ids: [Int]) {
+        let ids = Set(ids)
+        for index in insights.indices where ids.contains(insights[index].id) { insights[index].stale = true }
+        for index in recommendations.indices where ids.contains(recommendations[index].id) { recommendations[index].stale = true }
+        for index in questions.indices where ids.contains(questions[index].id) { questions[index].stale = true }
+        for index in asked.indices where ids.contains(asked[index].id) { asked[index].stale = true }
+    }
+
+    func setSuggestions(_ suggestions: [String], for id: Int) {
+        guard let index = asked.firstIndex(where: { $0.id == id }) else { return }
+        asked[index].suggestions = suggestions
+        asked[index].pending = false
     }
 }
 
@@ -62,17 +96,31 @@ final class InsightStore: ObservableObject {
 ///
 /// Tier 2 — the DEEP model is engaged only on the light model's say-so:
 /// a detected question gets suggested answers (fast, its own lane so it
-/// never waits behind analysis); a meaningful development gets the board of
-/// key insights, recommendations and questions to ask revised. Its system
-/// prompt (context + documents) is byte-stable across requests for prompt
-/// caching.
+/// never waits behind analysis); a meaningful development extends the
+/// board — new key insights, recommendations and questions to ask are
+/// added as the meeting goes, and items that no longer hold are retired
+/// (shown crossed out), never silently removed. Its system prompt (context
+/// + documents) is byte-stable across requests for prompt caching.
 final class InsightEngine: @unchecked Sendable {
 
-    /// The living board the deep model maintains.
-    struct Board: Equatable {
-        var insights: [String] = []
-        var recommendations: [String] = []
-        var questions: [String] = []
+    /// What a board item is. Every item (and every question put to the
+    /// user) carries a session-unique id the deep model can retire it by.
+    enum Kind: String, CaseIterable {
+        case insight, recommendation, question
+        /// Key in the deep model's JSON reply and heading in its prompt.
+        var listKey: String {
+            switch self {
+            case .insight: return "insights"
+            case .recommendation: return "recommendations"
+            case .question: return "questions"
+            }
+        }
+    }
+
+    struct Item {
+        let id: Int
+        let kind: Kind
+        let text: String
     }
 
     var apiKey = ""
@@ -86,10 +134,16 @@ final class InsightEngine: @unchecked Sendable {
 
     /// Updated running summary bullets (light model).
     var onSummary: (([String]) -> Void)?
-    /// Revised insights / recommendations / questions to ask (deep model).
-    var onBoard: ((Board) -> Void)?
-    /// A question was put to the user: (question, suggested answers).
-    var onAnswer: ((String, [String]) -> Void)?
+    /// New board items to add (deep model).
+    var onItems: (([Item]) -> Void)?
+    /// Ids (board items or asked questions) that no longer hold.
+    var onRetire: (([Int]) -> Void)?
+    /// A question was just put to the user: (id, question). Fires at once;
+    /// the suggestions follow through `onAnswer`.
+    var onAsked: ((Int, String) -> Void)?
+    /// Suggested answers for an asked question: (id, suggestions) — empty
+    /// when none could be produced.
+    var onAnswer: ((Int, [String]) -> Void)?
     /// True while the deep model is working.
     var onThinking: ((Bool) -> Void)?
     /// Problems worth showing; empty string clears.
@@ -102,12 +156,15 @@ final class InsightEngine: @unchecked Sendable {
     private var generation = 0
     private var deepSystemPrompt = ""
     private var summary: [String] = []
-    private var board = Board()
+    private var nextID = 1
+    private var items: [Item] = []              // standing board items
+    private var asked: [(id: Int, question: String)] = []   // standing asked questions
+    private var seenItemKeys: Set<String> = []  // every item ever added, normalized
     private var recent: [String] = []       // lines already triaged, oldest first
     private var pending: [String] = []      // new lines the light model hasn't seen
     private var ingestedChars = 0
     private var triageInFlight = false
-    private var questionQueue: [String] = []
+    private var questionQueue: [(id: Int, question: String)] = []
     private var lastQuestionKey = ""
     private var answerInFlight = false
     private var boardWanted = false
@@ -132,13 +189,18 @@ final class InsightEngine: @unchecked Sendable {
 
     /// Docs with a digest use it (full coverage, compact); undigested docs
     /// fall back to a raw prefix.
-    func start(context: String, docs: [(name: String, text: String, digest: String?)]) {
+    /// `history` is what was already said in this meeting (oldest first),
+    /// so a resumed meeting carries on with its context.
+    func start(context: String, docs: [(name: String, text: String, digest: String?)],
+               history: [String] = []) {
         var docsBlock = ""
         for doc in docs {
             let content = doc.digest ?? String(doc.text.prefix(3000))
             docsBlock += "\n--- Document memory: \(doc.name) ---\n\(content)\n"
         }
-        let contextBlock = String(context.prefix(1500))
+        // Project context + meeting agenda + meeting context (each already
+        // capped by the caller).
+        let contextBlock = String(context.prefix(9000))
         let language = userLanguageName
 
         let prompt = """
@@ -159,15 +221,22 @@ final class InsightEngine: @unchecked Sendable {
         is not knowable from the context, say what to check or how to \
         buy time.
 
-        TASK "board" — revise the living board. Reply \
-        {"insights": [...], "recommendations": [...], "questions": [...]}:
-        - insights: what matters in the meeting so far — what is implied, \
-        risks, where it is heading.
-        - recommendations: concrete things the user should do or say next.
-        - questions: sharp questions the user should ask.
-        At most 4 items per list, each at most 18 words. You are given the \
-        current board: keep items that still hold, drop stale ones, add \
-        new ones, most important first.
+        TASK "board" — the board is a running log the user reads during \
+        the meeting. You add to it as the meeting develops and retire what \
+        no longer holds. Reply {"insights": [...], "recommendations": \
+        [...], "questions": [...], "retire": [...]}:
+        - insights: NEW key insights — what matters, what is implied, \
+        risks, where this is heading.
+        - recommendations: NEW concrete things the user should do or say.
+        - questions: NEW sharp questions the user should ask.
+        Only items that are not on the board yet: never repeat or rephrase \
+        one that is. Up to 3 new items per list per reply, each at most 18 \
+        words; an empty list is fine when nothing new is worth adding.
+        - retire: the ids of items on the board that are no longer \
+        relevant — resolved, answered, overtaken by events, or proven \
+        wrong. This includes questions put to the user once they have \
+        been dealt with. Retired items are shown crossed out, so retire \
+        only what is really stale; [] when everything still stands.
 
         MEETING CONTEXT (from the user):
         \(contextBlock.isEmpty ? "(none)" : contextBlock)
@@ -181,8 +250,12 @@ final class InsightEngine: @unchecked Sendable {
             running = true
             deepSystemPrompt = prompt
             summary = []
-            board = Board()
-            recent = []
+            nextID = 1
+            items = []
+            asked = []
+            seenItemKeys = []
+            recent = history
+            trimRecent()
             pending = []
             ingestedChars = 0
             triageInFlight = false
@@ -342,12 +415,20 @@ final class InsightEngine: @unchecked Sendable {
         if let question = (reply["question"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !question.isEmpty, question.lowercased() != "null" {
-            let key = question.lowercased().filter { $0.isLetter || $0.isNumber }
+            let key = Self.normalized(question)
             if key != lastQuestionKey {
                 lastQuestionKey = key
-                questionQueue.append(question)
-                // Stay current: if the user is being peppered, answer the latest.
-                if questionQueue.count > 2 { questionQueue.removeFirst() }
+                let id = nextID
+                nextID += 1
+                asked.append((id, question))
+                // Show the question right away; suggestions follow.
+                onAsked?(id, question)
+                questionQueue.append((id, question))
+                // Stay current: if the user is being peppered, answer the
+                // latest — the skipped one stays listed without suggestions.
+                if questionQueue.count > 3 {
+                    onAnswer?(questionQueue.removeFirst().id, [])
+                }
             }
         }
 
@@ -363,7 +444,7 @@ final class InsightEngine: @unchecked Sendable {
 
     private func pumpAnswer() {
         guard running, !answerInFlight, !questionQueue.isEmpty else { return }
-        let question = questionQueue.removeFirst()
+        let (id, question) = questionQueue.removeFirst()
         answerInFlight = true
         setThinking()
         let gen = generation
@@ -386,11 +467,9 @@ final class InsightEngine: @unchecked Sendable {
                 switch result {
                 case .failure(let message):
                     self.status("Answer suggestions failed: \(message)")
+                    self.onAnswer?(id, [])
                 case .success(let content):
-                    let answers = Self.strings(Self.jsonObject(content)?["answers"], limit: 4)
-                    if !answers.isEmpty {
-                        self.onAnswer?(question, answers)
-                    }
+                    self.onAnswer?(id, Self.strings(Self.jsonObject(content)?["answers"], limit: 4))
                 }
                 self.pumpAnswer()
             }
@@ -421,13 +500,8 @@ final class InsightEngine: @unchecked Sendable {
 
         \(conversationBlock())
 
-        CURRENT BOARD:
-        insights:
-        \(board.insights.isEmpty ? "(none)" : Self.bullets(board.insights))
-        recommendations:
-        \(board.recommendations.isEmpty ? "(none)" : Self.bullets(board.recommendations))
-        questions:
-        \(board.questions.isEmpty ? "(none)" : Self.bullets(board.questions))
+        ON THE BOARD NOW (each item with its id):
+        \(boardListing())
         """
         chat(model: deepModel, system: deepSystemPrompt, user: user,
              maxTokens: 3000, reasoningEffort: "low", json: true, timeout: 60) { [weak self] result in
@@ -441,20 +515,51 @@ final class InsightEngine: @unchecked Sendable {
                     self.status("Insight board failed: \(message)")
                 case .success(let content):
                     if let reply = Self.jsonObject(content) {
-                        let revised = Board(
-                            insights: Self.strings(reply["insights"], limit: 4),
-                            recommendations: Self.strings(reply["recommendations"], limit: 4),
-                            questions: Self.strings(reply["questions"], limit: 4))
                         self.boardBuilt = true
-                        if revised != self.board {
-                            self.board = revised
-                            self.onBoard?(revised)
-                        }
+                        self.applyBoard(reply)
                     }
                 }
                 self.pumpBoard()
             }
         }
+    }
+
+    /// Adds the reply's new items and retires the ids it names.
+    private func applyBoard(_ reply: [String: Any]) {
+        let retire = Set(Self.ids(reply["retire"]))
+        let retired = items.filter { retire.contains($0.id) }.map(\.id)
+            + asked.filter { retire.contains($0.id) }.map(\.id)
+        if !retired.isEmpty {
+            items.removeAll { retire.contains($0.id) }
+            asked.removeAll { retire.contains($0.id) }
+            onRetire?(retired)
+        }
+
+        var added: [Item] = []
+        for kind in Kind.allCases {
+            for text in Self.strings(reply[kind.listKey], limit: 3) {
+                // The model is told not to repeat itself; hold it to that.
+                guard seenItemKeys.insert(Self.normalized(text)).inserted else { continue }
+                added.append(Item(id: nextID, kind: kind, text: text))
+                nextID += 1
+            }
+        }
+        if !added.isEmpty {
+            items.append(contentsOf: added)
+            onItems?(added)
+        }
+    }
+
+    /// Standing items only — retired ones are history the model needn't see.
+    private func boardListing() -> String {
+        var sections: [String] = []
+        for kind in Kind.allCases {
+            let lines = items.filter { $0.kind == kind }.map { "[\($0.id)] \($0.text)" }
+            sections.append("\(kind.listKey):\n\(lines.isEmpty ? "(none)" : lines.joined(separator: "\n"))")
+        }
+        let askedLines = asked.map { "[\($0.id)] \($0.question)" }
+        sections.append("questions put to the user:\n\(askedLines.isEmpty ? "(none)" : askedLines.joined(separator: "\n"))")
+        return sections.joined(separator: "\n")
     }
 
     // MARK: Helpers (queue-owned state)
@@ -503,6 +608,22 @@ final class InsightEngine: @unchecked Sendable {
 
     private static func bullets(_ lines: [String]) -> String {
         lines.map { "- \($0)" }.joined(separator: "\n")
+    }
+
+    private static func normalized(_ text: String) -> String {
+        text.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// A JSON list of ids, leniently: numbers or numeric strings.
+    static func ids(_ value: Any?) -> [Int] {
+        guard let list = value as? [Any] else { return [] }
+        return list.compactMap { entry in
+            if let number = entry as? NSNumber { return number.intValue }
+            if let text = entry as? String {
+                return Int(text.trimmingCharacters(in: CharacterSet(charactersIn: " []#")))
+            }
+            return nil
+        }
     }
 
     /// Lenient: models sometimes wrap the object in a code fence or prose.

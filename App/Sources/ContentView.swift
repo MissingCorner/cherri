@@ -31,6 +31,8 @@ struct ContentView: View {
                 topBar
                 if selectedTab == "insight" {
                     CallInsightView(store: state.insightStore, transcript: state.captionStore)
+                } else if selectedTab == "projects" {
+                    ProjectsView(projects: state.projects)
                 } else {
                     Spacer(minLength: 0)
                     centerSection
@@ -64,14 +66,16 @@ struct ContentView: View {
             Spacer()
                 .frame(width: 56) // traffic lights
             CherriLogo()
+            MeetingSelector(projects: state.projects) { selectedTab = "projects" }
             Spacer()
             Picker("", selection: $selectedTab) {
                 Text("Live").tag("live")
                 Text("Call Insight").tag("insight")
+                Text("Projects").tag("projects")
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 220)
+            .frame(width: 320)
             Spacer()
             Button {
                 state.overlayEnabled.toggle()
@@ -192,6 +196,13 @@ struct ContentView: View {
             .tint(state.transcribeOnly ? .orange : nil)
             .keyboardShortcut("d", modifiers: [.command])
             .help("Turn off dubbing and translation (⌘D): only speech-to-text runs, in the original language, for captions, the overlay and Call Insight. Far cheaper than interpreting.")
+
+            if !state.hasActiveMeeting {
+                Label("Select or create a meeting at the top left to start listening",
+                      systemImage: "folder.badge.plus")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
 
             if !state.isRunning && !state.driverInstalled && !state.liveMode {
                 Label("Audio driver not installed — run `make install-driver`", systemImage: "exclamationmark.triangle.fill")

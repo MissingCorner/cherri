@@ -1,3 +1,4 @@
+import Combine
 import CoreAudio
 import Foundation
 import SwiftUI
@@ -56,9 +57,11 @@ final class AppState: ObservableObject {
         }
     }
     private let subtitleOverlay = SubtitleOverlayController()
-    /// Anything on screen (or the insight engine) that reads the transcript.
+    /// Anything that reads the transcript: what's on screen, the insight
+    /// engine — and the meeting a running session stores it in.
     private var wantsTranscript: Bool {
         captionsEnabled || insightEnabled || overlayEnabled || transcribeOnly
+            || sessionMeetingID != nil
     }
 
     /// Transcription only: no dubbing and no translation at all. The
@@ -122,6 +125,70 @@ final class AppState: ObservableObject {
     let captionStore = CaptionStore()
     let insightStore = InsightStore()
     private let insightEngine = InsightEngine()
+
+    // MARK: Projects & meetings
+
+    /// Projects, their meetings, and each meeting's stored conversation.
+    let projects = ProjectStore()
+    private var projectsObserver: AnyCancellable?
+    /// The meeting the running session records into (fixed at Start).
+    private var sessionMeetingID: UUID?
+
+    /// A session can only run inside a meeting; the active one can't be
+    /// swapped while it is running.
+    var hasActiveMeeting: Bool { projects.selectedMeeting != nil }
+    var canChangeMeeting: Bool { !isRunning && !isStarting }
+
+    func newProject() {
+        let project = projects.addProject(name: "New Project")
+        projects.focus = .project(project.id)
+    }
+
+    /// Creates a meeting and makes it the active one (unless a session is
+    /// running in another).
+    func newMeeting(in projectID: UUID) {
+        // The pre-project global pre-context carries over into the very
+        // first meeting, so nothing the user wrote is lost.
+        let isFirstEver = projects.projects.allSatisfy { $0.meetings.isEmpty }
+        let carried = isFirstEver ? insightContext : ""
+        guard let meeting = projects.addMeeting(to: projectID, context: carried) else { return }
+        if isFirstEver { insightContext = "" }
+        if canChangeMeeting {
+            projects.select(meeting: meeting.id, in: projectID)
+        }
+        projects.focus = .meeting(project: projectID, meeting: meeting.id)
+    }
+
+    /// Project context + this meeting's agenda and context, for the
+    /// insight models.
+    private func insightContextBlock() -> String {
+        guard let project = projects.selectedProject,
+              let meeting = projects.selectedMeeting else { return "" }
+        func clean(_ text: String, _ limit: Int) -> String {
+            String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(limit))
+        }
+        var parts = ["PROJECT: \(project.name)"]
+        let projectContext = clean(project.context, 3000)
+        if !projectContext.isEmpty { parts.append("Project context:\n\(projectContext)") }
+        parts.append("MEETING: \(meeting.title)")
+        let agenda = clean(meeting.agenda, 2000)
+        if !agenda.isEmpty { parts.append("Agenda:\n\(agenda)") }
+        let meetingContext = clean(meeting.context, 3000)
+        if !meetingContext.isEmpty { parts.append("Meeting context:\n\(meetingContext)") }
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// Stores a finished transcript line in the session's meeting.
+    private func storeLine(_ caption: Caption) {
+        guard let meetingID = sessionMeetingID else { return }
+        projects.appendTranscript(
+            TranscriptEntry(
+                date: Date(),
+                speaker: caption.speaker == .you ? .you : .them,
+                text: caption.text,
+                translated: caption.isTranslation),
+            to: meetingID)
+    }
 
     @Published var insightEnabled = false {
         didSet {
@@ -194,23 +261,19 @@ final class AppState: ObservableObject {
         insightEngine.onSummary = { [weak self] bullets in
             Task { @MainActor in self?.insightStore.summary = bullets.joined(separator: "\n") }
         }
-        insightEngine.onBoard = { [weak self] board in
+        insightEngine.onItems = { [weak self] items in
+            Task { @MainActor in self?.insightStore.add(items) }
+        }
+        insightEngine.onRetire = { [weak self] ids in
+            Task { @MainActor in self?.insightStore.retire(ids) }
+        }
+        insightEngine.onAsked = { [weak self] id, question in
             Task { @MainActor in
-                guard let store = self?.insightStore else { return }
-                store.insights = board.insights
-                store.recommendations = board.recommendations
-                store.questions = board.questions
+                self?.insightStore.asked.insert(.init(id: id, date: Date(), question: question), at: 0)
             }
         }
-        insightEngine.onAnswer = { [weak self] question, suggestions in
-            Task { @MainActor in
-                guard let store = self?.insightStore else { return }
-                store.answers.insert(
-                    .init(date: Date(), question: question, suggestions: suggestions), at: 0)
-                if store.answers.count > 8 {
-                    store.answers.removeLast(store.answers.count - 8)
-                }
-            }
+        insightEngine.onAnswer = { [weak self] id, suggestions in
+            Task { @MainActor in self?.insightStore.setSuggestions(suggestions, for: id) }
         }
         insightEngine.onThinking = { [weak self] thinking in
             Task { @MainActor in self?.insightStore.thinking = thinking }
@@ -224,9 +287,18 @@ final class AppState: ObservableObject {
                 }
             }
         }
+        // Resuming a meeting: the engine picks up from what was already
+        // said in it.
+        var history: [String] = []
+        if let meetingID = projects.selectedMeetingID {
+            history = projects.transcript(for: meetingID).suffix(60).map {
+                "\($0.speaker == .you ? "You" : "Them"): \($0.text)"
+            }
+        }
         insightEngine.start(
-            context: insightContext,
-            docs: insightStore.docs.map { ($0.name, $0.text, $0.digest) })
+            context: insightContextBlock(),
+            docs: insightStore.docs.map { ($0.name, $0.text, $0.digest) },
+            history: history)
     }
     /// True when the session has been running a while but the meeting side
     /// is dead silent — almost always the meeting app's speaker not routed
@@ -433,6 +505,12 @@ final class AppState: ObservableObject {
 
         refreshDevices()
 
+        // The meeting selector, the Start gate and the Projects tab all hang
+        // off the project store; republish its changes as our own.
+        projectsObserver = projects.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+
         if overlayEnabled {
             // After launch finishes, so the panel has a screen to land on.
             DispatchQueue.main.async { [weak self] in
@@ -512,6 +590,10 @@ final class AppState: ObservableObject {
         lastError = nil
         refreshDevices()
 
+        guard let project = projects.selectedProject, let meeting = projects.selectedMeeting else {
+            lastError = "Select or create a meeting first — the Project › Meeting menu at the top left."
+            return
+        }
         guard liveMode || driverInstalled else {
             lastError = "Virtual audio driver not installed. Run `make install-driver` in the project folder, then click Refresh."
             return
@@ -540,6 +622,9 @@ final class AppState: ObservableObject {
 
         saveAPIKey()
         micMuted = false
+        // From here every finished line is stored in this meeting.
+        sessionMeetingID = meeting.id
+        projects.markSessionStarted(meeting: meeting.id, in: project.id)
         captionStore.captions.removeAll()
         insightStore.clearOutput()
         liveCaptionIndex.removeAll()
@@ -597,6 +682,7 @@ final class AppState: ObservableObject {
                 await MainActor.run { [weak self] in
                     self?.isStarting = false
                     self?.isRunning = false
+                    self?.sessionMeetingID = nil
                     self?.lastError = error.localizedDescription
                 }
             }
@@ -605,6 +691,12 @@ final class AppState: ObservableObject {
 
     func stop() {
         pipeline.stop()
+        // Lines still mid-sentence are closed so they are stored too.
+        for index in liveCaptionIndex.values.sorted() {
+            finalizeCaption(at: index)
+        }
+        liveCaptionIndex.removeAll()
+        sessionMeetingID = nil
         isRunning = false
         noMeetingAudio = false
         runningSince = nil
@@ -745,8 +837,9 @@ final class AppState: ObservableObject {
         guard wantsFallbackTranscription else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        captionStore.captions.append(
-            Caption(speaker: speaker, text: trimmed, isFinal: true, isTranslation: false))
+        let line = Caption(speaker: speaker, text: trimmed, isFinal: true, isTranslation: false)
+        captionStore.captions.append(line)
+        storeLine(line)
         // In-person Live mode has one shared mic: these lines could be
         // either side, so don't tell the engine they are the user's.
         feedInsight(speaker: speaker, text: trimmed, sharedMic: liveMode)
@@ -763,6 +856,7 @@ final class AppState: ObservableObject {
         }
         guard !caption.isFinal else { return }
         captionStore.captions[index].isFinal = true
+        storeLine(caption)
         feedInsight(speaker: caption.speaker, text: caption.text)
     }
 
