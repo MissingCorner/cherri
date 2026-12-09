@@ -122,6 +122,7 @@ struct CallInsightView: View {
             }
             .buttonStyle(.glass)
             .tint(showTranscript ? .blue : nil)
+            ListenButton(share: state.share, compact: true)
             Spacer()
             ViewingStatus(share: state.share)
         }

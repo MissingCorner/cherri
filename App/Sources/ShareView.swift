@@ -110,7 +110,7 @@ struct SharePanel: View {
         Group {
             VStack(alignment: .leading, spacing: 8) {
                 heading("Share this meeting")
-                note("Others running Cherri follow your transcript and Call Insight live. They only watch: your audio, files and keys stay on this Mac.")
+                note("Others running Cherri follow your transcript and Call Insight live, and can listen in. They only watch and listen: your files and keys stay on this Mac.")
                 Button {
                     state.startSharing()
                 } label: {
@@ -258,6 +258,14 @@ struct SharePanel: View {
                 note("Anyone with the invite can follow this meeting until you stop sharing or change the code.")
             }
 
+            Toggle(isOn: Binding(get: { share.sharesAudio }, set: { share.setSharesAudio($0) })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Share audio")
+                    note("Viewers hear what you hear — the meeting and its translation — and your voice. Muting your mic mutes it for them too.")
+                }
+            }
+            .toggleStyle(.switch)
+
             VStack(alignment: .leading, spacing: 6) {
                 reach(symbol: "wifi", color: .green,
                       text: "Nearby — Cherris on this network see “\(share.localName)” and join with the code.")
@@ -342,9 +350,12 @@ struct SharePanel: View {
                     .foregroundStyle(.orange)
             }
             note("The Live captions, subtitle overlay and Call Insight tab mirror the host. Nothing from this Mac is sent to the meeting.")
-            Button("Leave meeting") { share.leave() }
-                .buttonStyle(.glass)
-                .tint(.red)
+            HStack(spacing: 10) {
+                ListenButton(share: share)
+                Button("Leave meeting") { share.leave() }
+                    .buttonStyle(.glass)
+                    .tint(.red)
+            }
         }
     }
 
@@ -398,9 +409,12 @@ struct ViewingStage: View {
                     .foregroundStyle(.secondary)
             }
             ViewingStatus(share: share)
-            Button("Leave meeting") { share.leave() }
-                .buttonStyle(.glass)
-                .padding(.top, 6)
+            HStack(spacing: 10) {
+                ListenButton(share: share)
+                Button("Leave meeting") { share.leave() }
+                    .buttonStyle(.glass)
+            }
+            .padding(.top, 6)
             Text("The transcript below, the subtitle overlay and the Call Insight tab follow the host live.")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
@@ -440,5 +454,40 @@ struct ViewingStatus: View {
             return "Connected — waiting for the host to start"
         }
         return meta.transcribeOnly ? "Live — transcribing" : "Live — interpreting"
+    }
+}
+
+/// A viewer's switch for the host's audio — or, when the host sends none,
+/// a note saying so.
+struct ListenButton: View {
+    @ObservedObject var share: MeetingShare
+    /// Icon only, for tight rows.
+    var compact = false
+
+    var body: some View {
+        if share.remoteMeta?.audio == true {
+            Button {
+                share.setListens(!share.listens)
+            } label: {
+                if compact {
+                    Image(systemName: symbol)
+                } else {
+                    Label(share.listens ? "Listening" : "Listen", systemImage: symbol)
+                }
+            }
+            .buttonStyle(.glass)
+            .tint(share.listens ? .blue : nil)
+            .help(share.listens
+                  ? "Playing the host's audio — what the host hears, and the host's voice. Click to mute."
+                  : "Play the host's audio: what the host hears, and the host's voice.")
+        } else if !compact {
+            Label("Host isn't sharing audio", systemImage: "speaker.slash")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private var symbol: String {
+        share.listens ? "speaker.wave.2.fill" : "speaker.slash.fill"
     }
 }

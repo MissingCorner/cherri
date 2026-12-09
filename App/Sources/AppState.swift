@@ -237,6 +237,20 @@ final class AppState: ObservableObject {
         share.onJoined = { [weak self] in self?.remoteJoined() }
         share.onRemoteFrame = { [weak self] frame in self?.applyRemote(frame) }
 
+        // The meeting's sound: what the speaker plays plus the microphone,
+        // straight from the audio threads (a no-op with nobody listening).
+        let sender = share.audioSender
+        pipeline.onProgramAudio = { samples, count, rate in
+            sender.pushProgram(samples, count: count, rate: rate)
+        }
+        pipeline.onVoiceAudio = { samples, count, rate in
+            sender.pushVoice(samples, count: count, rate: rate)
+        }
+        // A viewer hears the host on the output picked here.
+        $selectedOutputUID
+            .sink { [weak self] uid in self?.share.audioPlayer.setOutputDevice(uid: uid) }
+            .store(in: &shareObservers)
+
         // Anything a viewer sees changing here marks a sync as due; the
         // share coalesces them and works out what actually changed.
         captionStore.$captions
@@ -268,7 +282,8 @@ final class AppState: ObservableObject {
                 transcribeOnly: transcribeOnly,
                 insightEnabled: insightEnabled,
                 meetingLanguageCode: meetingLanguageCode,
-                userLanguageCode: userLanguageCode),
+                userLanguageCode: userLanguageCode,
+                audio: share.sharesAudio),
             captions: captionStore.captions.map {
                 SharedCaption(id: $0.id, you: $0.speaker == .you, text: $0.text,
                               isFinal: $0.isFinal, isTranslation: $0.isTranslation)

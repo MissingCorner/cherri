@@ -58,6 +58,16 @@ final class FloatRingBuffer {
         os_unfair_lock_unlock(&lock)
     }
 
+    /// Throws away the oldest `n` samples (to catch up after falling behind).
+    func discard(_ n: Int) {
+        guard n > 0 else { return }
+        os_unfair_lock_lock(&lock)
+        let dropped = min(n, count)
+        readIndex = (readIndex + dropped) % buffer.count
+        count -= dropped
+        os_unfair_lock_unlock(&lock)
+    }
+
     /// Reads up to `n` samples; zero-fills the remainder. Returns the number of
     /// real samples delivered.
     @discardableResult

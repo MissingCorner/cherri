@@ -99,6 +99,12 @@ final class InterpreterPipeline {
     }
 
     var onCaption: ((String, Bool, Caption.Speaker) -> Void)?
+    /// Taps for sharing the meeting's sound (see ShareAudio.swift), called
+    /// on the audio IO threads with mono samples and their sample rate:
+    /// what the speaker plays, and the microphone (silent while muted).
+    /// Set once, before the first start.
+    var onProgramAudio: ((UnsafePointer<Float>, Int, Double) -> Void)?
+    var onVoiceAudio: ((UnsafePointer<Float>, Int, Double) -> Void)?
     /// Throttled (~10 Hz) level/streaming telemetry for the UI:
     /// (micDb, micStreaming, meetingDb, meetingStreaming).
     var onLevels: ((Float, Bool, Float, Bool) -> Void)?
@@ -548,8 +554,10 @@ final class InterpreterPipeline {
 
             // One mic feeds BOTH directions; each engine stays silent when
             // the speech is already in its target language.
+            let micRate = mic.sampleRate
             mic.onAudio = { [weak self] samples, count in
                 guard let self, !self.micMuted else { return }
+                self.onVoiceAudio?(samples, count, micRate)
                 let gated = self.gatedChunk(self.micGate, samples, count)
                 self.emitLevels()
                 guard let chunk = gated else { return }
@@ -647,8 +655,10 @@ final class InterpreterPipeline {
         micGate = VoiceGate(sampleRate: mic.sampleRate)
         meetingGate = VoiceGate(sampleRate: meeting.sampleRate)
 
+        let micRate = mic.sampleRate
         mic.onAudio = { [weak self] samples, count in
             guard let self, !self.micMuted else { return }
+            self.onVoiceAudio?(samples, count, micRate)
             // Conference mode: real voice straight into the virtual mic mix.
             if let toVirtualMic = self.micToVirtualMic {
                 let passthrough = toVirtualMic.process(samples, count: count)
@@ -766,6 +776,7 @@ final class InterpreterPipeline {
         case 2: outboundRing.read(into: out, count: n)
         default: out.update(repeating: 0, count: n)
         }
+        onProgramAudio?(out, n, speakerRate)
         if frames > n {
             (out + n).update(repeating: 0, count: frames - n)
         }
@@ -798,6 +809,7 @@ final class InterpreterPipeline {
                 }
             }
         }
+        onProgramAudio?(out, n, speakerRate)
         mixInVoiceTest(out, count: n)
         if frames > n {
             (out + n).update(repeating: 0, count: frames - n)

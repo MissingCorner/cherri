@@ -57,6 +57,11 @@ private struct StatusBarMenu: View {
             .disabled(state.isStarting || state.isViewing)
 
             if state.isViewing {
+                if state.viewed?.audio == true {
+                    Button(state.share.listens ? "Mute Host Audio" : "Listen to Host Audio") {
+                        state.share.setListens(!state.share.listens)
+                    }
+                }
                 Button("Leave Shared Meeting") { state.share.leave() }
             }
             if state.share.role == .hosting {
