@@ -451,7 +451,10 @@ final class MeetingShare: ObservableObject {
     /// Relay used until another is entered in the share panel — the
     /// deployed `relay/` Worker — so sharing across the internet needs no
     /// setup. Clearing the field in the panel turns the relay off.
-    static let defaultRelay = "wss://cherri-relay.nhan3344.workers.dev"
+    static let defaultRelay = "wss://cherri-relay.missingcorner.workers.dev"
+    /// Relays that no longer exist. A saved setting or an old invite that
+    /// names one is moved to `defaultRelay` instead of failing to connect.
+    nonisolated static let retiredRelayHosts: Set<String> = ["cherri-relay.nhan3344.workers.dev"]
 
     @Published private(set) var role: Role = .off
     /// Relay address as entered; empty for nearby sharing only.
@@ -514,6 +517,10 @@ final class MeetingShare: ObservableObject {
     private var joinStarted = Date.distantPast
     private var lastHeard = Date.distantPast
     private var lastHello = Date.distantPast
+    /// Viewer side: whether the relay connection has opened, and why it
+    /// last went down — so a join that times out can say which it was.
+    private var viewRelayOpened = false
+    private var viewRelayError: String?
 
     /// One slow tick drives heartbeats and timeouts for both roles.
     private var ticker: DispatchSourceTimer?
@@ -533,7 +540,12 @@ final class MeetingShare: ObservableObject {
     init(localName: String? = nil, defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.localName = localName ?? Host.current().localizedName ?? "Mac"
-        relayAddress = defaults.string(forKey: Self.relayKey) ?? Self.defaultRelay
+        var relay = defaults.string(forKey: Self.relayKey) ?? Self.defaultRelay
+        if Self.isRetired(relay) {
+            relay = Self.defaultRelay
+            defaults.set(relay, forKey: Self.relayKey)
+        }
+        relayAddress = relay
         if let stored = defaults.string(forKey: Self.codeKey), Self.normalize(stored).count == 8 {
             code = Self.normalize(stored)
         } else {
@@ -596,6 +608,12 @@ final class MeetingShare: ObservableObject {
         guard let url = URL(string: text), let scheme = url.scheme, ["ws", "wss"].contains(scheme),
               let host = url.host, !host.isEmpty else { return nil }
         return url
+    }
+
+    /// Whether an address names a relay that has been taken down.
+    nonisolated static func isRetired(_ address: String) -> Bool {
+        guard let host = relayBase(from: address)?.host?.lowercased() else { return false }
+        return retiredRelayHosts.contains(host)
     }
 
     private static func roomURL(base: URL, room: String, role: String) -> URL? {
@@ -1012,7 +1030,9 @@ final class MeetingShare: ObservableObject {
     /// Joins through the relay from what the host handed out: a full
     /// invite, or a bare code (using the relay already set here).
     func join(invite: String) {
-        let parsed = Self.parseInvite(invite)
+        var parsed = Self.parseInvite(invite)
+        // An invite handed out before the relay moved.
+        if let relay = parsed.relay, Self.isRetired(relay) { parsed.relay = Self.defaultRelay }
         guard prepareToJoin(code: parsed.code) else { return }
         guard let base = Self.relayBase(from: parsed.relay ?? relayAddress) else {
             link = .ended(parsed.relay == nil
@@ -1032,12 +1052,16 @@ final class MeetingShare: ObservableObject {
         link = .connecting("the meeting")
         joinStarted = Date()
         lastHeard = .distantPast
+        viewRelayOpened = false
+        viewRelayError = nil
         attempt += 1
         let attempt = attempt
         let relay = RelayLink(url: url, queue: queue)
         relay.onOpen = { [weak self] in
             Task { @MainActor in
                 guard let self, self.attempt == attempt else { return }
+                self.viewRelayOpened = true
+                self.viewRelayError = nil
                 // (Re)connected: ask for everything, we may have missed some.
                 self.sayHello(sync: true)
             }
@@ -1049,6 +1073,12 @@ final class MeetingShare: ObservableObject {
                 guard let self, self.attempt == attempt else { return }
                 self.lastHeard = Date()
                 self.received(frame)
+            }
+        }
+        relay.onDown = { [weak self] reason in
+            Task { @MainActor in
+                guard let self, self.attempt == attempt else { return }
+                self.viewRelayError = reason
             }
         }
         viewRelay = relay
@@ -1160,6 +1190,15 @@ final class MeetingShare: ObservableObject {
         if role != .viewing {
             // In the room but nobody answered: wrong code, or no host.
             if now.timeIntervalSince(joinStarted) > Self.joinTimeout {
+                // Never got into the room: the relay itself was unreachable.
+                if !viewRelayOpened {
+                    var host = "the relay"
+                    if case .relay(let url, _) = target, let name = url.host { host = name }
+                    endViewing("Couldn't reach the relay (\(host))"
+                        + (viewRelayError.map { ": \($0)" } ?? ".")
+                        + " Check your internet connection and the relay address.")
+                    return
+                }
                 endViewing("No meeting is being shared with that code right now — check the code, and that the host has sharing on.")
             } else if now.timeIntervalSince(lastHello) >= 3 {
                 sayHello(sync: true)
