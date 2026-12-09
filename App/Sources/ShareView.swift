@@ -123,9 +123,10 @@ struct SharePanel: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 heading("Join a meeting")
-                TextField("Invite or join code from the host", text: $invite)
+                TextField("Join code (ABCD-EFGH) or invite link", text: $invite)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(join)
+                joinRoute
                 nearbyHosts
                 HStack(spacing: 10) {
                     Button(action: join) {
@@ -151,6 +152,32 @@ struct SharePanel: View {
 
     private var selectedHost: MeetingShare.DiscoveredHost? {
         share.discovered.first { $0.name == pickedHost }
+    }
+
+    /// Where a join will go for what's typed: a bare code is filled in
+    /// with the relay, so it's shown before joining.
+    @ViewBuilder
+    private var joinRoute: some View {
+        let typed = invite.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typed.isEmpty, selectedHost == nil {
+            let parsed = MeetingShare.parseInvite(typed)
+            if parsed.code.isEmpty {
+                Label("Add the host's join code to this address.", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if let relay = share.joinRelay(for: typed) {
+                Label {
+                    Text("\(MeetingShare.display(parsed.code)) via \(relay.absoluteString)")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } icon: {
+                    Image(systemName: "globe")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .help(parsed.relay == nil ? "The relay is filled in from the setting below." : "The relay comes from the invite.")
+            }
+        }
     }
 
     private var isConnecting: Bool {
@@ -215,7 +242,7 @@ struct SharePanel: View {
             if state.isRunning || state.isStarting {
                 note("Stop your own session to join someone else's meeting.")
             } else {
-                note("Paste the host's invite to join from anywhere. On the same network, pick the host under Nearby and type its join code.")
+                note("Type the host's join code (or paste its invite) to join from anywhere — the relay below is filled in for you. On the same network you can also pick the host under Nearby.")
             }
         }
     }

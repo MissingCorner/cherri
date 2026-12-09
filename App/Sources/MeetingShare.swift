@@ -627,11 +627,17 @@ final class MeetingShare: ObservableObject {
         return "\(base.absoluteString)#\(Self.display(code))"
     }
 
-    /// Splits what a viewer typed or pasted — a bare code, or a full
-    /// invite ("wss://relay…#ABCD-EFGH").
+    /// Splits what a viewer typed or pasted — a bare code, a full invite
+    /// ("wss://relay…#ABCD-EFGH"), or a relay address with no code yet
+    /// (code "").
     nonisolated static func parseInvite(_ text: String) -> (relay: String?, code: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let hash = text.lastIndex(of: "#") else { return (nil, normalize(text)) }
+        guard let hash = text.lastIndex(of: "#") else {
+            // Codes are letters and digits only: anything with a scheme, a
+            // dot or a slash is an address, not a code.
+            if text.contains("://") || text.contains(".") || text.contains("/") { return (text, "") }
+            return (nil, normalize(text))
+        }
         let relay = String(text[..<hash]).trimmingCharacters(in: .whitespaces)
         return (relay.isEmpty ? nil : relay, normalize(String(text[text.index(after: hash)...])))
     }
@@ -1027,17 +1033,29 @@ final class MeetingShare: ObservableObject {
         connectDirect()
     }
 
-    /// Joins through the relay from what the host handed out: a full
-    /// invite, or a bare code (using the relay already set here).
-    func join(invite: String) {
-        var parsed = Self.parseInvite(invite)
+    /// The relay a join would go through for what was typed: the invite's
+    /// own relay, else the one set here, else `defaultRelay` — so a bare
+    /// join code is enough.
+    func joinRelay(for text: String) -> URL? {
+        var relay = Self.parseInvite(text).relay
         // An invite handed out before the relay moved.
-        if let relay = parsed.relay, Self.isRetired(relay) { parsed.relay = Self.defaultRelay }
+        if let address = relay, Self.isRetired(address) { relay = Self.defaultRelay }
+        if relay == nil { relay = relayAddress.isEmpty ? Self.defaultRelay : relayAddress }
+        return relay.flatMap { Self.relayBase(from: $0) }
+    }
+
+    /// Joins through the relay from what the host handed out: a full
+    /// invite, or just the join code (through `joinRelay(for:)`).
+    func join(invite: String) {
+        let parsed = Self.parseInvite(invite)
+        if parsed.relay != nil, parsed.code.isEmpty {
+            guard role != .hosting else { return }
+            link = .ended("That's only the relay address — add the host's join code (…#ABCD-EFGH), or just type the code.")
+            return
+        }
         guard prepareToJoin(code: parsed.code) else { return }
-        guard let base = Self.relayBase(from: parsed.relay ?? relayAddress) else {
-            link = .ended(parsed.relay == nil
-                ? "To join over the internet, paste the host's full invite (it includes the relay address) — or pick a nearby host."
-                : "The relay address in that invite isn't valid.")
+        guard let base = joinRelay(for: invite) else {
+            link = .ended("The relay address in that invite isn't valid.")
             return
         }
         let cipher = ShareCipher(code: parsed.code)
@@ -1046,7 +1064,7 @@ final class MeetingShare: ObservableObject {
             return
         }
         // Remember the relay an invite brought, so sharing back just works.
-        if let relay = parsed.relay, relayAddress.isEmpty { setRelay(relay) }
+        if parsed.relay != nil, relayAddress.isEmpty { setRelay(base.absoluteString) }
 
         target = .relay(url: url, cipher: cipher)
         link = .connecting("the meeting")
@@ -1093,7 +1111,9 @@ final class MeetingShare: ObservableObject {
         remoteMeta = nil
         target = nil
         guard code.count >= 4 else {
-            link = .ended("Enter the join code shown on the host's Cherri.")
+            link = .ended(code.isEmpty
+                ? "Enter the join code shown on the host's Cherri."
+                : "That join code is too short — it looks like ABCD-EFGH.")
             return false
         }
         return true
