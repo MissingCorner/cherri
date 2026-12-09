@@ -153,9 +153,9 @@ Insights always use the OpenAI key, whichever provider translates.
 
 One Cherri runs the meeting and **hosts**; other Cherris **view** it — the
 same transcript, subtitle overlay and Call Insight board (insights,
-questions with suggested answers, the running summary), updating live.
-Viewers only watch: no audio, files or API keys leave the host, and a viewer
-needs no keys or audio setup of its own.
+questions with suggested answers, the running summary), updating live — and
+the meeting's **sound**. Viewers only watch and listen: no files or API keys
+leave the host, and a viewer needs no keys or audio setup of its own.
 
 Open the **people button** in the top bar.
 
@@ -169,6 +169,16 @@ Open the **people button** in the top bar.
   host; *Leave meeting* goes back to your own Cherri. A viewer joining late
   gets the board so far and the latest 100 transcript lines. What a viewer
   sees is not saved into its own Projects.
+
+**Audio.** With *Share audio* on in the host's panel (the default), viewers
+hear what the host hears — the meeting with the translation dubbed over it —
+plus the host's own voice; muting the mic mutes it for them too. It plays on
+the viewer's selected output device, about a third of a second behind the
+host, and *Listening* / *Listen* on the viewer turns it off and on. Use
+headphones when viewing in the same room as the host, or mute it. The sound
+is Opus at about 32 kbit/s, sent down the same links as the transcript with
+the same protection; when a link falls behind, sound is dropped rather than
+played late.
 
 There are two ways to reach a host, used side by side:
 

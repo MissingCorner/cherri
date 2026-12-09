@@ -2,6 +2,7 @@ import Combine
 import CryptoKit
 import Foundation
 import Network
+import os.lock
 
 /// Meeting sharing. One Cherri runs the meeting and **hosts**; other
 /// Cherris **view**, mirroring its transcript and Call Insight output live.
@@ -16,7 +17,9 @@ import Network
 ///   the relay room is a one-way hash of it: the relay never sees the code
 ///   or a word of the meeting.
 ///
-/// Either way a frame is the same JSON (`ShareFrame`).
+/// Either way a frame is the same JSON (`ShareFrame`) — or, for the
+/// meeting's sound, a binary audio frame (see ShareAudio.swift) that rides
+/// the same links.
 
 // MARK: - Wire model
 
@@ -33,6 +36,9 @@ struct SharedMeta: Codable, Equatable {
     var insightEnabled = false
     var meetingLanguageCode = "en"
     var userLanguageCode = "en"
+    /// The host is sending the meeting's sound too. Optional: hosts from
+    /// before audio sharing don't say.
+    var audio: Bool?
 }
 
 struct SharedCaption: Codable, Equatable, Identifiable {
@@ -148,6 +154,11 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate, @unchecked Sendabl
     private var stopped = false
     private var retryDelay: TimeInterval = 1
     private var pinger: DispatchSourceTimer?
+    /// Messages handed to the socket and not yet written out.
+    private var unsent = 0
+    /// With this many waiting, the connection is behind: sound is dropped
+    /// rather than sent late.
+    private static let droppableBacklog = 12
 
     init(url: URL, queue: DispatchQueue) {
         self.url = url
@@ -158,12 +169,19 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate, @unchecked Sendabl
         queue.async { [self] in connect() }
     }
 
-    func send(_ data: Data) {
+    /// `droppable`: skip this message if the connection is behind (audio —
+    /// late is worse than missing).
+    func send(_ data: Data, droppable: Bool = false) {
         queue.async { [self] in
             guard isOpen, let task else { return }
+            if droppable, unsent >= Self.droppableBacklog { return }
+            unsent += 1
             task.send(.data(data)) { [weak self] error in
-                guard let self, let error else { return }
-                self.queue.async { self.dropped(task, error.localizedDescription) }
+                guard let self else { return }
+                self.queue.async {
+                    if task === self.task { self.unsent -= 1 }
+                    if let error { self.dropped(task, error.localizedDescription) }
+                }
             }
         }
     }
@@ -203,6 +221,7 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate, @unchecked Sendabl
         guard let task = session?.webSocketTask(with: url) else { return }
         task.maximumMessageSize = 4 << 20
         self.task = task
+        unsent = 0
         task.resume()
         receive(on: task)
     }
@@ -284,6 +303,8 @@ final class ShareLink: @unchecked Sendable {
     let id = UUID()
     var onReady: (() -> Void)?
     var onFrame: ((ShareFrame) -> Void)?
+    /// A binary audio frame (see ShareAudio.swift).
+    var onAudio: ((Data) -> Void)?
     /// Fires exactly once, however the link ended.
     var onClosed: ((NWError?) -> Void)?
 
@@ -298,6 +319,8 @@ final class ShareLink: @unchecked Sendable {
     private static let maxFrameBytes = 8 << 20
     /// A peer this far behind is dropped rather than buffered forever.
     private static let maxBacklog = 400
+    /// Sound is dropped, not queued, once this many frames are waiting.
+    private static let audioBacklog = 12
 
     init(_ connection: NWConnection, queue: DispatchQueue) {
         self.connection = connection
@@ -339,10 +362,12 @@ final class ShareLink: @unchecked Sendable {
         }
     }
 
-    /// Sends one encoded frame. Safe from any thread.
-    func send(_ payload: Data, thenClose: Bool = false) {
+    /// Sends one encoded frame. Safe from any thread. `droppable`: skip it
+    /// if the peer is behind (audio — late is worse than missing).
+    func send(_ payload: Data, thenClose: Bool = false, droppable: Bool = false) {
         queue.async { [self] in
             guard !closed, ready else { return }
+            if droppable, backlog >= Self.audioBacklog { return }
             guard backlog < Self.maxBacklog else {
                 finish(.posix(.ENOBUFS))
                 return
@@ -399,11 +424,43 @@ final class ShareLink: @unchecked Sendable {
                 return
             }
             // An undecodable frame is skipped, not fatal.
-            if let frame = try? JSONDecoder().decode(ShareFrame.self, from: data) {
+            if ShareAudioWire.isAudio(data) {
+                self.onAudio?(data)
+            } else if let frame = try? JSONDecoder().decode(ShareFrame.self, from: data) {
                 self.onFrame?(frame)
             }
             self.receiveHeader()
         }
+    }
+}
+
+// MARK: - Where the host's audio goes
+
+/// The links audio frames are sent down. Set on the main thread as viewers
+/// come and go; read on the audio sender's queue, so sound never waits for
+/// the main thread.
+final class ShareAudioRoutes: @unchecked Sendable {
+    private var lock = os_unfair_lock_s()
+    private var direct: [ShareLink] = []
+    private var relay: RelayLink?
+    private var cipher: ShareCipher?
+
+    func set(direct: [ShareLink], relay: RelayLink?, cipher: ShareCipher?) {
+        os_unfair_lock_lock(&lock)
+        self.direct = direct
+        self.relay = relay
+        self.cipher = cipher
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func send(_ frame: Data) {
+        os_unfair_lock_lock(&lock)
+        let direct = direct
+        let relay = relay
+        let cipher = cipher
+        os_unfair_lock_unlock(&lock)
+        for link in direct { link.send(frame, droppable: true) }
+        if let relay, let sealed = cipher?.seal(frame) { relay.send(sealed, droppable: true) }
     }
 }
 
@@ -456,13 +513,22 @@ final class MeetingShare: ObservableObject {
     /// names one is moved to `defaultRelay` instead of failing to connect.
     nonisolated static let retiredRelayHosts: Set<String> = ["cherri-relay.nhan3344.workers.dev"]
 
-    @Published private(set) var role: Role = .off
+    @Published private(set) var role: Role = .off {
+        didSet { refreshAudio() }
+    }
     /// Relay address as entered; empty for nearby sharing only.
     @Published private(set) var relayAddress: String
 
     // Hosting
     @Published private(set) var code: String
-    @Published private(set) var viewers: [Viewer] = []
+    @Published private(set) var viewers: [Viewer] = [] {
+        didSet { refreshAudio() }
+    }
+    /// Viewers also get the meeting's sound: what this Mac's speaker plays
+    /// and its microphone.
+    @Published private(set) var sharesAudio: Bool {
+        didSet { refreshAudio() }
+    }
     @Published private(set) var hostError: String?
     @Published private(set) var relayStatus: RelayStatus = .notSetUp
 
@@ -471,6 +537,10 @@ final class MeetingShare: ObservableObject {
     @Published private(set) var link: Link = .idle
     /// The host's meeting, while viewing.
     @Published private(set) var remoteMeta: SharedMeta?
+    /// Play the host's audio while viewing.
+    @Published private(set) var listens: Bool {
+        didSet { refreshAudio() }
+    }
 
     /// Host side: the state to share, read whenever a sync is due.
     var stateProvider: (() -> SharedState)?
@@ -482,10 +552,18 @@ final class MeetingShare: ObservableObject {
 
     let localName: String
 
+    /// Host side: fed by the session's audio threads (see ShareAudio.swift).
+    let audioSender = ShareAudioSender()
+    /// Viewer side: plays what the host sends.
+    let audioPlayer = ShareAudioPlayer()
+    private let audioRoutes = ShareAudioRoutes()
+
     private let queue = DispatchQueue(label: "cherri.share")
     private let defaults: UserDefaults
     private static let codeKey = "shareCode"
     private static let relayKey = "shareRelay"
+    private static let audioKey = "shareAudio"
+    private static let listenKey = "shareListen"
 
     // Hosting
     private var listener: NWListener?
@@ -546,6 +624,8 @@ final class MeetingShare: ObservableObject {
             defaults.set(relay, forKey: Self.relayKey)
         }
         relayAddress = relay
+        sharesAudio = defaults.object(forKey: Self.audioKey) as? Bool ?? true
+        listens = defaults.object(forKey: Self.listenKey) as? Bool ?? true
         if let stored = defaults.string(forKey: Self.codeKey), Self.normalize(stored).count == 8 {
             code = Self.normalize(stored)
         } else {
@@ -553,6 +633,36 @@ final class MeetingShare: ObservableObject {
             code = fresh
             defaults.set(fresh, forKey: Self.codeKey)
         }
+        audioSender.onFrame = { [audioRoutes] frame in audioRoutes.send(frame) }
+    }
+
+    // MARK: Audio
+
+    /// Host: whether viewers get the meeting's sound as well.
+    func setSharesAudio(_ on: Bool) {
+        guard on != sharesAudio else { return }
+        sharesAudio = on
+        defaults.set(on, forKey: Self.audioKey)
+        setNeedsSync()
+    }
+
+    /// Viewer: whether to play the host's audio.
+    func setListens(_ on: Bool) {
+        guard on != listens else { return }
+        listens = on
+        defaults.set(on, forKey: Self.listenKey)
+    }
+
+    /// Points the audio sender at whoever is watching now (and stops it
+    /// with nobody to send to), and the player at whether to play.
+    private func refreshAudio() {
+        let sending = role == .hosting && sharesAudio && hasAudience
+        audioRoutes.set(
+            direct: sending ? Array(links.values) : [],
+            relay: sending && !relaySeen.isEmpty ? hostRelay : nil,
+            cipher: hostCipher)
+        audioSender.setActive(sending)
+        audioPlayer.setListening(role == .viewing && listens)
     }
 
     // MARK: Join code, relay address, invites
@@ -644,7 +754,7 @@ final class MeetingShare: ObservableObject {
 
     /// TLS keyed by the join code: the same code on both ends, or the
     /// handshake fails.
-    private static func parameters(code: String) -> NWParameters {
+    static func parameters(code: String) -> NWParameters {
         let tls = NWProtocolTLS.Options()
         let key = SymmetricKey(data: Data(normalize(code).utf8))
         let secret = HMAC<SHA256>.authenticationCode(for: Data("cherri-share-v1".utf8), using: key)
@@ -1084,9 +1194,14 @@ final class MeetingShare: ObservableObject {
                 self.sayHello(sync: true)
             }
         }
-        relay.onMessage = { [weak self] sealed in
-            guard let plain = cipher.open(sealed),
-                  let frame = try? JSONDecoder().decode(ShareFrame.self, from: plain) else { return }
+        relay.onMessage = { [weak self, audioPlayer] sealed in
+            guard let plain = cipher.open(sealed) else { return }
+            if ShareAudioWire.isAudio(plain) {
+                // Straight to the player: sound doesn't wait for the main thread.
+                audioPlayer.receive(plain)
+                return
+            }
+            guard let frame = try? JSONDecoder().decode(ShareFrame.self, from: plain) else { return }
             Task { @MainActor in
                 guard let self, self.attempt == attempt else { return }
                 self.lastHeard = Date()
@@ -1162,6 +1277,7 @@ final class MeetingShare: ObservableObject {
                 self.received(frame)
             }
         }
+        link.onAudio = { [audioPlayer] frame in audioPlayer.receive(frame) }
         link.onClosed = { [weak self] error in
             Task { @MainActor in
                 guard let self, self.attempt == attempt else { return }
