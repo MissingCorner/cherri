@@ -161,11 +161,7 @@ struct SharePanel: View {
         let typed = invite.trimmingCharacters(in: .whitespacesAndNewlines)
         if !typed.isEmpty, selectedHost == nil {
             let parsed = MeetingShare.parseInvite(typed)
-            if parsed.code.isEmpty {
-                Label("Add the host's join code to this address.", systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            } else if let relay = share.joinRelay(for: typed) {
+            if !parsed.code.isEmpty, let relay = share.joinRelay(for: typed) {
                 Label {
                     Text("\(MeetingShare.display(parsed.code)) via \(relay.absoluteString)")
                         .lineLimit(1)
