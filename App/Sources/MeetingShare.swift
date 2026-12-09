@@ -451,7 +451,10 @@ final class MeetingShare: ObservableObject {
     /// Relay used until another is entered in the share panel — the
     /// deployed `relay/` Worker — so sharing across the internet needs no
     /// setup. Clearing the field in the panel turns the relay off.
-    static let defaultRelay = "wss://cherri-relay.nhan3344.workers.dev"
+    nonisolated static let defaultRelay = "wss://cherri-relay.missingcorner.workers.dev"
+    /// Former built-in relays that were never deployed. A saved copy of one
+    /// is dropped on launch, and invites naming one use `defaultRelay`.
+    private nonisolated static let retiredRelays: Set<String> = ["wss://cherri-relay.nhan3344.workers.dev"]
 
     @Published private(set) var role: Role = .off
     /// Relay address as entered; empty for nearby sharing only.
@@ -533,6 +536,9 @@ final class MeetingShare: ObservableObject {
     init(localName: String? = nil, defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.localName = localName ?? Host.current().localizedName ?? "Mac"
+        if let saved = defaults.string(forKey: Self.relayKey), Self.isRetiredRelay(saved) {
+            defaults.removeObject(forKey: Self.relayKey)
+        }
         relayAddress = defaults.string(forKey: Self.relayKey) ?? Self.defaultRelay
         if let stored = defaults.string(forKey: Self.codeKey), Self.normalize(stored).count == 8 {
             code = Self.normalize(stored)
@@ -586,7 +592,17 @@ final class MeetingShare: ObservableObject {
 
     /// The relay's base URL from whatever was typed: "relay.example.com",
     /// "https://…" and "wss://…" all work.
+    /// A retired relay is swapped for `defaultRelay`, so old invites still connect.
     nonisolated static func relayBase(from address: String) -> URL? {
+        guard let url = parsedRelayURL(address) else { return nil }
+        return retiredRelays.contains(url.absoluteString) ? URL(string: defaultRelay) : url
+    }
+
+    nonisolated static func isRetiredRelay(_ address: String) -> Bool {
+        parsedRelayURL(address).map { retiredRelays.contains($0.absoluteString) } ?? false
+    }
+
+    private nonisolated static func parsedRelayURL(_ address: String) -> URL? {
         var text = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         if text.hasPrefix("https://") { text = "wss://" + text.dropFirst(8) }
