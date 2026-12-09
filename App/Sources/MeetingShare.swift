@@ -1119,15 +1119,20 @@ final class MeetingShare: ObservableObject {
         connectDirect()
     }
 
+    /// The relay a join goes through: the invite's own, else the one set
+    /// here, else `defaultRelay` — so a bare join code is always enough.
+    func joinRelay(for text: String) -> URL? {
+        let relay = Self.parseInvite(text).relay ?? (relayAddress.isEmpty ? Self.defaultRelay : relayAddress)
+        return Self.relayBase(from: relay)
+    }
+
     /// Joins through the relay from what the host handed out: a full
-    /// invite, or a bare code (using the relay already set here).
+    /// invite, or just the join code (see `joinRelay(for:)`).
     func join(invite: String) {
         let parsed = Self.parseInvite(invite)
         guard prepareToJoin(code: parsed.code) else { return }
-        guard let base = Self.relayBase(from: parsed.relay ?? relayAddress) else {
-            link = .ended(parsed.relay == nil
-                ? "To join over the internet, paste the host's full invite (it includes the relay address) — or pick a nearby host."
-                : "The relay address in that invite isn't valid.")
+        guard let base = joinRelay(for: invite) else {
+            link = .ended("The relay address in that invite isn't valid.")
             return
         }
         let cipher = ShareCipher(code: parsed.code)
