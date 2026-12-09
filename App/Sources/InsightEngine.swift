@@ -84,6 +84,41 @@ final class InsightStore: ObservableObject {
         asked[index].suggestions = suggestions
         asked[index].pending = false
     }
+
+    // MARK: Meeting sharing
+
+    /// Everything on the board, for viewers of a shared meeting.
+    var shared: SharedInsight {
+        func wire(_ items: [Item]) -> [SharedItem] {
+            items.map { SharedItem(id: $0.id, date: $0.date, text: $0.text, stale: $0.stale) }
+        }
+        return SharedInsight(
+            insights: wire(insights),
+            recommendations: wire(recommendations),
+            questions: wire(questions),
+            asked: asked.map {
+                SharedAsked(id: $0.id, date: $0.date, question: $0.question,
+                            suggestions: $0.suggestions, pending: $0.pending, stale: $0.stale)
+            },
+            summary: summary,
+            thinking: thinking)
+    }
+
+    /// Replaces the board with a host's.
+    func apply(_ shared: SharedInsight) {
+        func local(_ items: [SharedItem]) -> [Item] {
+            items.map { Item(id: $0.id, date: $0.date, text: $0.text, stale: $0.stale) }
+        }
+        insights = local(shared.insights)
+        recommendations = local(shared.recommendations)
+        questions = local(shared.questions)
+        asked = shared.asked.map {
+            Asked(id: $0.id, date: $0.date, question: $0.question,
+                  suggestions: $0.suggestions, pending: $0.pending, stale: $0.stale)
+        }
+        if summary != shared.summary { summary = shared.summary }
+        if thinking != shared.thinking { thinking = shared.thinking }
+    }
 }
 
 /// Call Insight engine, two tiers.

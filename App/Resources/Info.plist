@@ -26,6 +26,12 @@
 	<string>public.app-category.productivity</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>MIAgent captures your microphone and meeting audio to provide live translation.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Cherri uses the local network to share a meeting with nearby Cherri apps, and to find meetings shared near you.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_cherri-share._tcp</string>
+	</array>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>NSHighResolutionCapable</key>

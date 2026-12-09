@@ -26,15 +26,21 @@ struct CallInsightView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            controls
-            preparation
+            if state.isViewing {
+                // The host's board: nothing to prepare or switch on here.
+                viewingHeader
+            } else {
+                controls
+                preparation
+            }
             Divider()
             HStack(alignment: .top, spacing: 14) {
                 if showTranscript {
                     InsightTranscriptPanel(
                         store: transcript,
-                        listening: state.isRunning
-                            && (state.insightEnabled || state.captionsEnabled || state.transcribeOnly))
+                        listening: state.viewed?.isRunning ?? (state.isRunning
+                            && (state.insightEnabled || state.captionsEnabled || state.transcribeOnly)),
+                        selfLabel: state.shownSelfLabel)
                         .frame(width: 250)
                         .transition(.move(edge: .leading).combined(with: .opacity))
                     Divider()
@@ -83,6 +89,43 @@ struct CallInsightView: View {
     }
 
     // MARK: Controls
+
+    /// Whether insights are being produced — by the host while viewing.
+    private var insightsOn: Bool { state.viewed?.insightEnabled ?? state.insightEnabled }
+    private var sessionLive: Bool { state.viewed?.isRunning ?? state.isRunning }
+
+    private var insightsOffText: String {
+        state.isViewing
+            ? "The host hasn't turned on Live insights for this meeting"
+            : "Turn on Live insights, add your files, then Start the session"
+    }
+
+    /// Replaces the controls and preparation while viewing a shared meeting.
+    private var viewingHeader: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "eye.fill")
+                .foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Viewing \(state.viewed?.hostName ?? "a shared meeting")")
+                    .font(.system(.body, design: .rounded).weight(.medium))
+                if let meta = state.viewed {
+                    Text([meta.projectName, meta.meetingTitle].filter { !$0.isEmpty }.joined(separator: " › "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Button {
+                showTranscript.toggle()
+            } label: {
+                Label("Transcript", systemImage: showTranscript ? "text.bubble.fill" : "text.bubble")
+            }
+            .buttonStyle(.glass)
+            .tint(showTranscript ? .blue : nil)
+            Spacer()
+            ViewingStatus(share: state.share)
+        }
+    }
 
     private var controls: some View {
         HStack(spacing: 12) {
@@ -259,14 +302,12 @@ struct CallInsightView: View {
     /// holds stays, crossed out.
     @ViewBuilder
     private func stream(_ bubbles: [Bubble], emptySymbol: String, emptyText: String) -> some View {
-        let thinking = store.thinking && state.isRunning
+        let thinking = store.thinking && sessionLive
         if bubbles.isEmpty && !thinking {
             VStack {
                 emptyState(
                     symbol: emptySymbol,
-                    text: state.insightEnabled
-                        ? emptyText
-                        : "Turn on Live insights, add your files, then Start the session")
+                    text: insightsOn ? emptyText : insightsOffText)
                 Spacer()
             }
         } else {
@@ -379,7 +420,9 @@ struct CallInsightView: View {
     private func askedBubble(_ asked: InsightStore.Asked, isLatest: Bool) -> some View {
         let color = asked.stale ? Color.secondary : Color.orange
         return VStack(alignment: .leading, spacing: 8) {
-            bubbleHeader(asked.stale ? "Asked of you · dealt with" : "Asked of you",
+            bubbleHeader(state.isViewing
+                             ? (asked.stale ? "Asked of the host · dealt with" : "Asked of the host")
+                             : (asked.stale ? "Asked of you · dealt with" : "Asked of you"),
                          symbol: "bubble.left.and.text.bubble.right.fill",
                          color: color, date: asked.date)
             Text(asked.question)
@@ -446,9 +489,9 @@ struct CallInsightView: View {
             if summaryLines.isEmpty {
                 emptyState(
                     symbol: "text.alignleft",
-                    text: state.insightEnabled
+                    text: insightsOn
                         ? "A running summary of the meeting is kept here, rewritten as the conversation moves on"
-                        : "Turn on Live insights, add your files, then Start the session")
+                        : insightsOffText)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(summaryLines.enumerated()), id: \.offset) { _, line in
@@ -496,6 +539,8 @@ struct CallInsightView: View {
 private struct InsightTranscriptPanel: View {
     @ObservedObject var store: CaptionStore
     let listening: Bool
+    /// "You" — or "Host" when the transcript is someone else's.
+    let selfLabel: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -509,7 +554,7 @@ private struct InsightTranscriptPanel: View {
                 Text("Them")
                 Circle().fill(Color.green).frame(width: 5, height: 5)
                     .padding(.leading, 4)
-                Text("You")
+                Text(selfLabel)
             }
             .font(.caption2)
             .foregroundStyle(.tertiary)

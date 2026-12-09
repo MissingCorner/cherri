@@ -30,3 +30,7 @@ xcuserdata/
 *.pkg
 *.dmg
 *.iconset/
+
+# Cloudflare Wrangler local state (relay/)
+.wrangler/
+node_modules/

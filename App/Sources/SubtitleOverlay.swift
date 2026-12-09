@@ -166,7 +166,7 @@ struct SubtitleOverlayView: View {
     private var lines: [Caption] {
         let range = SubtitleOverlayStyle.retainedLinesRange
         let kept = min(max(retainedLines, range.lowerBound), range.upperBound)
-        return Array(store.captions.filter { state.liveMode || $0.speaker == .them }.suffix(1 + kept))
+        return Array(store.captions.filter { state.shownLiveMode || $0.speaker == .them }.suffix(1 + kept))
     }
 
     var body: some View {

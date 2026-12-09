@@ -35,9 +35,14 @@ struct ContentView: View {
                     ProjectsView(projects: state.projects)
                 } else {
                     Spacer(minLength: 0)
-                    centerSection
+                    if state.isViewing {
+                        ViewingStage(share: state.share)
+                    } else {
+                        centerSection
+                    }
                     Spacer(minLength: 0)
-                    if state.captionsEnabled || state.transcribeOnly {
+                    // A viewer is here for the host's transcript.
+                    if state.isViewing || state.captionsEnabled || state.transcribeOnly {
                         CaptionsStrip(store: state.captionStore)
                             .frame(height: 235)
                     }
@@ -65,7 +70,10 @@ struct ContentView: View {
         HStack(spacing: 10) {
             Spacer()
                 .frame(width: 56) // traffic lights
+            // When the bar gets tight the tab picker gives way before the
+            // wordmark does.
             CherriLogo()
+                .layoutPriority(2)
             MeetingSelector(projects: state.projects) { selectedTab = "projects" }
             Spacer()
             Picker("", selection: $selectedTab) {
@@ -75,8 +83,10 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 320)
+            .frame(minWidth: 260, maxWidth: 320)
+            .layoutPriority(1)
             Spacer()
+            ShareButton(share: state.share)
             Button {
                 state.overlayEnabled.toggle()
             } label: {
@@ -455,28 +465,30 @@ private struct CaptionsStrip: View {
     var body: some View {
         VStack(spacing: 0) {
             Divider()
-            if state.liveMode {
+            if state.shownLiveMode {
                 // One room, one interpreter: a single chronological feed.
                 LiveCaptionFeed(
-                    myLanguage: AppState.languageName(for: state.userLanguageCode),
-                    theirLanguage: AppState.languageName(for: state.meetingLanguageCode),
+                    myLanguage: state.shownUserLanguage,
+                    theirLanguage: state.shownMeetingLanguage,
                     captions: store.captions)
             } else {
                 HStack(spacing: 0) {
                     // A translated direction shows the interpreter's text;
                     // an untranslated one shows the original speech (when
                     // transcription-only or Call Insight transcribes it).
+                    // While viewing a shared meeting these are the
+                    // host's two directions.
                     CaptionFeed(
-                        title: state.dubsMeeting
-                            ? "Them → \(AppState.languageName(for: state.userLanguageCode))"
+                        title: state.shownDubsMeeting
+                            ? "Them → \(state.shownUserLanguage)"
                             : "Them · original",
                         accent: .blue,
                         captions: store.captions.filter { $0.speaker == .them })
                     Divider()
                     CaptionFeed(
-                        title: state.dubsMine
-                            ? "You → \(AppState.languageName(for: state.meetingLanguageCode))"
-                            : "You · original",
+                        title: state.shownDubsMine
+                            ? "\(state.shownSelfLabel) → \(state.shownMeetingLanguage)"
+                            : "\(state.shownSelfLabel) · original",
                         accent: .green,
                         captions: store.captions.filter { $0.speaker == .you })
                 }

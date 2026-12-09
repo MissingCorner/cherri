@@ -190,6 +190,126 @@ final class AppState: ObservableObject {
             to: meetingID)
     }
 
+    // MARK: Sharing — host this meeting for others, or view someone else's
+
+    /// Lets other Cherris follow this meeting live, or this one follow
+    /// another's (see MeetingShare.swift).
+    let share = MeetingShare()
+    private var shareObservers: Set<AnyCancellable> = []
+
+    /// Mirroring another Cherri's meeting: nothing runs locally, the
+    /// transcript and Call Insight show the host's.
+    var isViewing: Bool { share.role == .viewing }
+    /// The host's meeting, while viewing one.
+    var viewed: SharedMeta? { isViewing ? share.remoteMeta : nil }
+
+    // How what's on screen is labelled — by the host's settings while
+    // viewing, ours otherwise.
+    var shownLiveMode: Bool { viewed?.liveMode ?? liveMode }
+    var shownDubsMeeting: Bool { viewed?.dubsMeeting ?? dubsMeeting }
+    var shownDubsMine: Bool { viewed?.dubsMine ?? dubsMine }
+    var shownUserLanguage: String { Self.languageName(for: viewed?.userLanguageCode ?? userLanguageCode) }
+    var shownMeetingLanguage: String { Self.languageName(for: viewed?.meetingLanguageCode ?? meetingLanguageCode) }
+    /// The host's "You" is "Host" to a viewer.
+    var shownSelfLabel: String { isViewing ? "Host" : "You" }
+
+    func startSharing() {
+        guard !isViewing else { return }
+        share.startHosting()
+    }
+
+    /// Joins a shared meeting: directly when a nearby host is picked,
+    /// otherwise through the relay named by the invite.
+    func joinShared(nearby host: MeetingShare.DiscoveredHost?, invite: String) {
+        guard !isRunning, !isStarting else {
+            lastError = "Stop your own session before joining a shared meeting."
+            return
+        }
+        if let host {
+            share.join(host, code: invite)
+        } else {
+            share.join(invite: invite)
+        }
+    }
+
+    private func wireSharing() {
+        share.stateProvider = { [weak self] in self?.sharedState() ?? SharedState() }
+        share.onJoined = { [weak self] in self?.remoteJoined() }
+        share.onRemoteFrame = { [weak self] frame in self?.applyRemote(frame) }
+
+        // Anything a viewer sees changing here marks a sync as due; the
+        // share coalesces them and works out what actually changed.
+        captionStore.$captions
+            .sink { [weak self] _ in self?.share.setNeedsSync() }
+            .store(in: &shareObservers)
+        insightStore.objectWillChange
+            .sink { [weak self] _ in self?.share.setNeedsSync() }
+            .store(in: &shareObservers)
+        objectWillChange
+            .sink { [weak self] _ in self?.share.setNeedsSync() }
+            .store(in: &shareObservers)
+        // The window follows the share's role, viewers and link.
+        share.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &shareObservers)
+    }
+
+    /// What viewers of this meeting get.
+    private func sharedState() -> SharedState {
+        SharedState(
+            meta: SharedMeta(
+                hostName: share.localName,
+                projectName: projects.selectedProject?.name ?? "",
+                meetingTitle: projects.selectedMeeting?.title ?? "",
+                isRunning: isRunning,
+                liveMode: liveMode,
+                dubsMeeting: dubsMeeting,
+                dubsMine: dubsMine,
+                transcribeOnly: transcribeOnly,
+                insightEnabled: insightEnabled,
+                meetingLanguageCode: meetingLanguageCode,
+                userLanguageCode: userLanguageCode),
+            captions: captionStore.captions.map {
+                SharedCaption(id: $0.id, you: $0.speaker == .you, text: $0.text,
+                              isFinal: $0.isFinal, isTranslation: $0.isTranslation)
+            },
+            insight: insightStore.shared)
+    }
+
+    /// Connected to a host: its content replaces what's on screen.
+    private func remoteJoined() {
+        captionStore.captions.removeAll()
+        liveCaptionIndex.removeAll()
+        insightStore.clearOutput()
+        insightStore.status = ""
+    }
+
+    private func applyRemote(_ frame: ShareFrame) {
+        guard isViewing else { return }
+        if let lines = frame.captions {
+            func local(_ line: SharedCaption) -> Caption {
+                Caption(id: line.id, speaker: line.you ? .you : .them, text: line.text,
+                        isFinal: line.isFinal, isTranslation: line.isTranslation)
+            }
+            if frame.replaceCaptions == true {
+                captionStore.captions = lines.map(local)
+            } else {
+                var captions = captionStore.captions
+                for line in lines {
+                    // Edits are almost always to the newest lines.
+                    if let index = captions.lastIndex(where: { $0.id == line.id }) {
+                        captions[index] = local(line)
+                    } else {
+                        captions.append(local(line))
+                    }
+                }
+                if captions.count > 100 { captions.removeFirst(captions.count - 100) }
+                captionStore.captions = captions
+            }
+        }
+        if let insight = frame.insight { insightStore.apply(insight) }
+    }
+
     @Published var insightEnabled = false {
         didSet {
             UserDefaults.standard.set(insightEnabled, forKey: "insightEnabled")
@@ -504,6 +624,7 @@ final class AppState: ObservableObject {
         }
 
         refreshDevices()
+        wireSharing()
 
         // The meeting selector, the Start gate and the Projects tab all hang
         // off the project store; republish its changes as our own.
@@ -587,6 +708,12 @@ final class AppState: ObservableObject {
 
     func start() {
         guard !isStarting, !isRunning else { return }
+        guard !isViewing else {
+            lastError = "You're viewing a shared meeting — leave it before starting your own session."
+            return
+        }
+        // A join still in progress would replace this session's transcript.
+        share.leave()
         lastError = nil
         refreshDevices()
 

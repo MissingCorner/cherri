@@ -54,7 +54,16 @@ private struct StatusBarMenu: View {
                    : (state.transcribeOnly ? "Start Transcribing" : "Start Interpreting")) {
                 state.toggle()
             }
-            .disabled(state.isStarting)
+            .disabled(state.isStarting || state.isViewing)
+
+            if state.isViewing {
+                Button("Leave Shared Meeting") { state.share.leave() }
+            }
+            if state.share.role == .hosting {
+                Button("Stop Sharing Meeting (\(state.share.viewers.count) watching)") {
+                    state.share.stopHosting()
+                }
+            }
 
             if state.isRunning {
                 Button(state.micMuted ? "Unmute Mic" : "Mute Mic") {
@@ -93,6 +102,7 @@ private struct StatusBarMenu: View {
 
     private var statusLine: String {
         if state.isStarting { return "Starting…" }
+        if let viewed = state.viewed { return "Viewing \(viewed.hostName)'s meeting" }
         if state.isRunning {
             let pair = "\(AppState.languageName(for: state.meetingLanguageCode)) ↔ \(AppState.languageName(for: state.userLanguageCode))"
             if state.transcribeOnly {

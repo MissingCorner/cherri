@@ -41,6 +41,7 @@ in 13 target languages.
 |---|---|
 | [Driver/MIAgentAudio.c](Driver/MIAgentAudio.c) | Core Audio HAL virtual driver (`AudioServerPlugIn`): two loopback pairs — each a visible one-directional device for meeting apps plus a hidden companion (tap/feed) used by Cherri, so app pickers only show the correct direction |
 | [App/Sources](App/Sources) | SwiftUI app: audio routing, ducking mix, Realtime API sessions, captions |
+| [relay/](relay) | Optional Cloudflare Worker that lets Cherris on different networks share a meeting (see *Sharing a meeting*) |
 | [Makefile](Makefile) | Builds everything with Command Line Tools only (no Xcode needed) |
 
 ## Requirements
@@ -147,6 +148,64 @@ longer holds is crossed out. **Meeting so far** is the running summary. The
 **Transcript** button shows or hides the transcript panel.
 
 Insights always use the OpenAI key, whichever provider translates.
+
+## Sharing a meeting
+
+One Cherri runs the meeting and **hosts**; other Cherris **view** it — the
+same transcript, subtitle overlay and Call Insight board (insights,
+questions with suggested answers, the running summary), updating live.
+Viewers only watch: no audio, files or API keys leave the host, and a viewer
+needs no keys or audio setup of its own.
+
+Open the **people button** in the top bar.
+
+- **Host**: *Start sharing*. The panel shows the **join code**, who is
+  watching, and *Copy invite*. Sharing is independent of Start/Stop — turn it
+  on before the meeting and viewers wait for you to start. *New code*
+  disconnects everyone and invalidates the old invite; sharing is off again
+  after a relaunch.
+- **Viewer**: paste the invite (or pick the host under *Nearby* and type its
+  code) and *Join*. The Live tab, the overlay and Call Insight now mirror the
+  host; *Leave meeting* goes back to your own Cherri. A viewer joining late
+  gets the board so far and the latest 100 transcript lines. What a viewer
+  sees is not saved into its own Projects.
+
+There are two ways to reach a host, used side by side:
+
+| | Nearby | Anywhere |
+|---|---|---|
+| Reach | Same network (or Macs close by, over peer-to-peer Wi-Fi) | Any network |
+| How | Viewer connects straight to the host, found over Bonjour | Host and viewers each connect out to a relay |
+| Setup | None — macOS asks once to allow local-network access | Deploy the relay once (below) |
+| Protection | TLS keyed by the join code | Encrypted end to end with a key derived from the join code |
+
+### The relay (sharing across the internet)
+
+Two Macs behind different routers can't connect to each other directly, so
+both dial out to a small relay that passes frames between them. It is a
+single Cloudflare Worker ([relay/worker.js](relay/worker.js)) and fits the
+free plan. Deploy it once, with a Cloudflare account:
+
+```bash
+cd relay && npx wrangler deploy
+```
+
+It prints an address like `https://cherri-relay.<you>.workers.dev`. The
+deployed relay's address is built in as `MeetingShare.defaultRelay`, so
+sharing across the internet works with no setup; to use a different relay,
+paste its address into **Relay** at the bottom of the share panel on the
+host (clearing the field turns the relay off). *Copy invite* produces
+`wss://cherri-relay…#ABCD-EFGH` — relay and code in one line — so a viewer
+who pastes it always reaches the host's relay.
+
+The relay never sees the meeting: frames are sealed (ChaCha20-Poly1305) with
+a key derived from the join code before they leave the host, and the room a
+meeting uses is a one-way hash of the code. It stores nothing.
+
+The join code is the only secret — treat an invite like a meeting link.
+It is 8 characters (about 40 bits), which keeps outsiders out but is not
+built to resist someone who records the traffic and has the means to grind
+through codes offline; use *New code* per meeting if that matters.
 
 ## Translation providers & engines
 

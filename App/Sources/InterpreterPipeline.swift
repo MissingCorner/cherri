@@ -4,7 +4,9 @@ import Foundation
 /// One line of the shared live transcript (Live captions + Call Insight).
 struct Caption: Identifiable, Equatable {
     enum Speaker { case them, you }
-    let id = UUID()
+    /// Stable for the life of the line; a viewer of a shared meeting keeps
+    /// the host's id so later edits land on the same row.
+    var id = UUID()
     let speaker: Speaker
     var text: String
     var isFinal: Bool
